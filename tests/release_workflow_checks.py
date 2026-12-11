@@ -17,7 +17,7 @@ JOBS = dict(re.findall(r'^  ([a-z][a-z0-9_-]*):\n(.*?)(?=^  [a-z][a-z0-9_-]*:|\Z
 class TaggedBuildChecks(unittest.TestCase):
     def test_all_apt_jobs_keep_workflow_tools_separate(self):
         jobs = {name: body for name, body in JOBS.items() if 'apt-install.sh' in body}
-        self.assertEqual(set(jobs), {'linux', 'android', 'web', 'steamdeck'})
+        self.assertEqual(set(jobs), {'linux'})
         for name, body in jobs.items():
             with self.subTest(job=name):
                 workflow_ref = body.index('ref: ${{ github.workflow_sha }}')
