@@ -208,6 +208,7 @@ uint8_t GridSlotOfEntry(uint8_t entryGridSlot, uint8_t gameMode, uint16_t course
 RaceSlot PlaceOnGrid(const Track& track, const NativeCourse& course, const GridPlacement& grid);
 // PlaceOnGrid on the parsed track's grid slot `slot` (Track::startGrid / startAngle); zero slots continue the
 // grid's rows (StartGridPosition).
+GridPlacement ExtendedTrackGridPlacement(const Track& track, const NativeCourse& surface, size_t slot, int32_t noseZ);
 RaceSlot SlotFromTrackGrid(const Track& track, const NativeCourse& course, size_t slot, int32_t noseZ);
 
 // Render-side view of one car (0x800133F0 / 0x8001336C): the world position in 16.16 m (with the reference-point
@@ -286,7 +287,11 @@ class ExternalDynamics {
 public:
     virtual ~ExternalDynamics() = default;
     virtual bool Owns(size_t slot) const = 0;
+    virtual bool HostDriverFallback() const { return false; }
+    virtual bool UsesHostDriver(size_t) const { return false; }
+    virtual void HostDriverInput(size_t,const CarBody&,const GearRequest&) {}
     virtual void Advance(std::span<Car> cars,const PadRecord* pads,bool held,int32_t (*deltas)[4]) = 0;
+    virtual void AfterMovement(std::span<Car>,bool) {}
     virtual void AfterContacts(std::span<Car> cars,bool held) = 0;
 };
 
@@ -339,6 +344,8 @@ public:
     // words for the results wait of the shell (0xA00 = X / Start; null = none).
     void Step(const PadRecord* pads, const uint32_t* buttons = nullptr);
     void SetExternalDynamics(std::unique_ptr<ExternalDynamics> dynamics);
+    bool HasExternalDynamics() const { return bool(externalDynamics_); }
+    bool UsesExternalDynamics(size_t slot) const { return externalDynamics_ && externalDynamics_->Owns(slot); }
 
     // The pad source of the pad-driven cars: the original reads each car's pad record inside the physics core
     // (0x8003C250 -> 0x80013EF0 for pad slot 2: record the logical pad into the replay stream / play the stream back,
@@ -374,6 +381,7 @@ public:
     bool WheelInNeutral(size_t i) const { return WheelNeutral(cars_[i].body, requests_[i]); }
     bool WheelDirectionBlocked(size_t i) const { return sim::WheelDirectionBlocked(cars_[i].body, requests_[i]); }
     const ExpandedCarContactState& Contact() const { return contact_; }
+    int32_t StepRate() const { return constants_.step.rate; }
     uint16_t HoldFrames() const { return shell_.State().hold; }
     // The race clock (0x80046F64, 1/3000 s): 0 at Setup, the dump's value after LoadState, +100 per frame while the
     // cars are not held (0x8003D168). The AI reads it (no steering on the start straight in the first 3 s).
@@ -384,6 +392,9 @@ public:
     // 0x8002A700 returned 0: the results wait after the finish is over (the original ends the race task).
     bool RaceTaskOver() const { return raceTaskOver_; }
     const int8_t* RaceOrder() const { return raceOrder_.data(); } // 0x801C8578: car indices in race order
+    const auto& RaceLines() const { return courseData_.sections; }
+    bool HostDriverFallback() const { return externalDynamics_ && externalDynamics_->HostDriverFallback(); }
+    bool DirtCourse() const { return courseData_.dirtCourse; }
     const NativeCourse& Course() const { return course_; }
     NativeCourse& Course() { return course_; }
 

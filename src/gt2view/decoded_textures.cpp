@@ -12,12 +12,17 @@
 
 namespace gt2view {
 void VkSceneRenderer::BeginGeneratedTextures(const std::string& cacheDirectory) {
-    WaitFrame();generatedAtlas_={};generatedCacheDirectory_=cacheDirectory;
+    WaitFrame();generatedAtlas_={};compactCourseImages_.clear();generatedPending_=false;generatedCacheDirectory_=cacheDirectory;
 }
 void VkSceneRenderer::UploadGeneratedTexture(uint32_t first,uint32_t width,uint32_t height,const uint32_t* rgba) {
     const auto origins=generatedAtlas_.Insert(width,height,rgba);
     UploadExternalTexture(first,width*height,rgba);
     UploadExternalTexture(first+width*height,uint32_t(origins.size()),origins.data());
+}
+void VkSceneRenderer::UploadCompactCourseTexture(uint32_t first,uint32_t width,uint32_t height,const uint32_t* rgba) {
+    const auto origins=generatedAtlas_.Insert(width,height,rgba);
+    UploadExternalTexture(first,uint32_t(origins.size()),origins.data());
+    auto& image=compactCourseImages_[first];image.width=width;image.height=height;image.rgba.assign(rgba,rgba+size_t(width)*height);
 }
 void VkSceneRenderer::UploadGeneratedImage() {
     if(generatedAtlas_.dirty) {
@@ -145,7 +150,7 @@ void VkSceneRenderer::PrepareFrameTextures(const std::vector<DrawItem>& items,si
     for(size_t face=0;face<3;++face)for(size_t draw=0;draw<nativeEnvironmentFaces_[face].size();++draw) {
         if(!nativeEnvironmentCached_[face][draw])continue;
         const auto& item=nativeEnvironmentFaces_[face][draw];
-        const auto* vertices=VertexAt(item.firstVertex);
+        const auto* vertices=VertexAt(item.firstVertex,item.vertexCount);
         if(!vertices){nativeEnvironmentCached_[face][draw]=0;continue;}
         const uint64_t range=(uint64_t(item.firstVertex)<<32)|item.vertexCount;
         auto [found,added]=environmentCodedRanges_.try_emplace(range,true);
@@ -196,6 +201,7 @@ void VkSceneRenderer::PrepareDecodedTextures(const std::vector<DrawItem>& items,
         // The source pass's harmless array descriptor must follow this image's
         // lifetime too; its initial 1px array has just been destroyed.
         write.dstBinding=12;vkUpdateDescriptorSets(device_,1,&write,0,nullptr);
+        write.dstBinding=15;vkUpdateDescriptorSets(device_,1,&write,0,nullptr);
         decodedInitialized_ = false;
     }
     // Pin all materials, admit soft particles first, then prepare ordinary draws.
@@ -204,33 +210,38 @@ void VkSceneRenderer::PrepareDecodedTextures(const std::vector<DrawItem>& items,
     for (unsigned pass = 0; pass < 3; ++pass) {
         for (size_t draw = 0; draw < decodedItems; ++draw) {
             const auto& item = items[draw];
+            // Imported GT4 courses use their own RGBA textures, never PS1 palette pages.
+            // Visibility changes merge ranges; scanning those spans in mapped VRAM
+            // repeatedly stalls the CPU without producing any usable decoded texture.
+            if (item.courseState) continue;
             if ((pass == 1 && !item.softParticle) || (pass == 2 && item.softParticle)) continue;
             if (uint64_t(item.firstVertex) + item.vertexCount > kMaxVertices) continue;
             if (item.firstVertex >= kVrDrivingVertexBase &&
                 uint64_t(item.firstVertex) + item.vertexCount <= uint64_t(kVrDrivingVertexBase) + kVrDrivingVertexLimit) {
                 // Interactive geometry can include the imported wheel's external
                 // RGBA texture. Only the hand/untextured path fits the cached shader.
-                const auto* driving = VertexAt(item.firstVertex);
+                const auto* driving = VertexAt(item.firstVertex,item.vertexCount);
                 bool supported = driving != nullptr;
                 for (uint32_t i = 0; supported && i < item.vertexCount; i += 3)
                     if (driving[i].flags & kExternalTexture) supported = false;
                 cachedDraws_[draw] = supported;
                 continue;
             }
-            const auto* vertices = VertexAt(item.firstVertex);
+            const auto* vertices = VertexAt(item.firstVertex,item.vertexCount);
             if (!vertices) continue; // never uploaded: RecordItems skips the draw
             const uint64_t range = (uint64_t(item.firstVertex) << 32) | item.vertexCount;
             auto [it, added] = materialRanges_.try_emplace(range);
             if (added) {
                 auto& materials = it->second;
                 for (uint32_t i = 0; i < item.vertexCount; i += 3) {
+                    const auto flags = vertexFlags_.at(size_t(item.firstVertex) + i);
+                    if (flags & kModelAtlasTexture) continue;
+                    if (flags & (kOverlay | kExternalTexture | kHdUi)) { materials.push_back(~uint64_t(0)); continue; }
+                    if (!(flags & kTextured)) continue;
                     const auto& v = vertices[i];
-                    if (v.flags & kModelAtlasTexture) continue;
-                    if (v.flags & (kOverlay | kExternalTexture | kHdUi)) { materials.push_back(~uint64_t(0)); continue; }
-                    if (!(v.flags & kTextured)) continue;
-                    const uint32_t clutDepth = v.clut | (((v.flags >> 8) & 3u) << 28);
+                    const uint32_t clutDepth = v.clut | (((flags >> 8) & 3u) << 28);
                     materials.push_back(DecodedTextureCache::MaterialKey(
-                        v.page, clutDepth, (v.flags & kCarPaint) != 0, (v.flags & kCourseSoft) != 0));
+                        v.page, clutDepth, (flags & kCarPaint) != 0, (flags & kCourseSoft) != 0));
                 }
                 std::sort(materials.begin(), materials.end());
                 materials.erase(std::unique(materials.begin(), materials.end()), materials.end());
@@ -253,6 +264,9 @@ void VkSceneRenderer::PrepareDecodedTextures(const std::vector<DrawItem>& items,
             cachedDraws_[draw] = supported && decoded_.misses == misses;
         }
     }
+    if(!overlapRecording_)CommitDecodedUploads();
+}
+void VkSceneRenderer::CommitDecodedUploads() {
     std::memcpy(decodedTable_.mapped, decoded_.table.data(), sizeof(decoded_.table));
     auto* upload = static_cast<uint32_t*>(decodedUpload_.mapped);
     for (uint32_t layer : decoded_.uploads)
@@ -307,7 +321,8 @@ void VkSceneRenderer::UploadDecodedTextures() {
     barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT; barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
     vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
-    decodedInitialized_ = true; decoded_.uploads.clear();
+    decodedInitialized_ = true;
+    if(!overlapRecording_)decoded_.uploads.clear();
 }
 }
 

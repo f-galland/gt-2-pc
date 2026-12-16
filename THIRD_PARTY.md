@@ -1,5 +1,7 @@
 # Dependencies and provenance
 
+- Menu text uses a rasterized ASCII subset of Roboto Medium, copyright 2011 Google Inc. See the Apache 2.0 license in the source kit at `third_party/roboto/LICENSE`.
+
 - Optional GT4 import tools: GTPS2ModelTool and PDTools, MIT. The preparation script builds pinned source archives; their versions and SHA-256 checks are recorded in `scripts/import_gt4_models.py`, and the original notices remain in the tool cache. These external tools are not linked into the game or bundled as binaries. Python, Pillow, NumPy and the .NET SDK are separate conversion prerequisites.
 - `tools/gt4import`: handwritten CAR4/MDLS/Tex1, SpecDB and showroom-pose code from the native GT4 reconstruction project. `PROVENANCE.json` and `SHOWROOM-PROVENANCE.json` record the imported source paths and hashes. No game bytes or generated decompiler output are included.
 
@@ -17,8 +19,7 @@ The existing reverse-engineering provenance is recorded in `db/`, `re/` and `doc
 
 Windows HID report padding was checked against [HIDAPI's Windows backend](https://github.com/libusb/hidapi/blob/master/windows/hid.c); DualSense USB/Bluetooth descriptor sizes were checked against [nondebug's device descriptors](https://github.com/nondebug/dualsense). These are protocol references; their source is not included.
 
-- `third_party/vrhands`: UltimateXR hand and technical-glove meshes with four authored finger poses, plus their skin/glove textures. Copyright VRMADA, MIT License; see `ULTIMATEXR_LICENSE.txt` and `SOURCE.md`. These are redistributable VR assets, not GT2 or GTA assets. The build embeds them in the executable so an APK update needs no game-data replacement.
-- Virtual-wheel and motion steering, hand basis and pose blending use MIT-licensed MiamiVR Quest code (`QuestDrivingVR.cpp`, `VRHandModel.cpp`, `vrhands_quest.cpp`); see `third_party/vrhands/MIAMIVR_LICENSE.txt`. GT2 supplies its own camera, rendering and original vehicle physics/replay integration.
+- `third_party/vrhands` contains the UltimateXR driving gloves, finger poses and fabric texture by VRMADA. The game embeds these assets under the [MIT License](third_party/vrhands/ULTIMATEXR_LICENSE.txt). See the [asset sources](third_party/vrhands/SOURCE.md).
 
 Player releases include dependency notices under LICENSES/, including the Android NDK/runtime and OpenXR loader licences. The installer can download Google's pinned Platform Tools 36.0.2 archive; it retains Google's NOTICE.txt and source.properties in its tool cache. These tools are not bundled in the source folder.
 

@@ -3,6 +3,7 @@
 // gt2game on the arcade disc: title -> arcade menus -> race -> menus (arcade_mode.h).
 #include "arcade_mode.h"
 #include "gt2formats/model_set_preload.h"
+#include "gt4_track_menu.h"
 #include "cockpit_preview.h"
 #include "gt2view/cockpit_badge.h"
 
@@ -83,6 +84,7 @@ uint32_t KeyBit(int key) {
     case 'S': return pad::kStart;
     case 'Q': return pad::kL1; // as the title's keys (title_mode.cpp): the card manager's delete mode (L1 + R1 held)
     case 'W': return pad::kR1;
+    case gt2::keys::kTab: return pad::kSelect;
     case gt2::keys::kDelete: return pad::kSquare;
     default: return 0;
     }
@@ -194,10 +196,8 @@ std::vector<uint8_t> NewCareerBlock(const DiscImage& disc, const GtfsVolume& vol
         std::printf("arcade: new-game button tables not read (%s); the pad tables stay 0 (unused by the arcade menus)\n", e.what());
         defaults.courseCount = uint16_t(ParseCourseInfo(vol.Read(".crsinfo")).entries.size());
     }
-    const career::CareerState s = career::NewCareer(defaults);
-    std::vector<uint8_t> block(sizeof(s));
-    std::memcpy(block.data(), &s, sizeof(s));
-    return block;
+    // The saved block, not sizeof(CareerState): the struct also holds the expanded garage's native handle.
+    return career::CareerStateBytes(career::NewCareer(defaults));
 }
 
 // Time Trial / Rally (game mode 6, the "ATT" event): the race overlay's arcade loop for mode 6 (member 0 0x80016F14 -> state
@@ -259,7 +259,7 @@ bool RunArcadeGhostSession(GameWindow& window, const DiscImage& disc, const Gtfs
         flow.pauseExitEnds = true;
         flow.carNames = ArcadeRaceSlotNames(raceBlock, data.carIds.size());
         flow.callerHandlesResults = true;
-        window.AddScript(std::to_string(window.Field() + 1) + ":enter"); // the pre-race panel (ours): the race starts at once
+        flow.startAtOnce = true; // no pre-race panel: the race starts at once
         const RaceViewResult r = RunRaceView(window, panels.get(), disc, vol, data, count, raceOptions, cfg, &flow);
         std::printf("arcade %s ended (exit %d, laps %d, best lap %s, new record %u)\n", kind, int(r.exit), r.lapNumber, FormatMs(r.bestLap).c_str(),
                     unsigned(r.newRecord));
@@ -277,6 +277,7 @@ bool RunArcadeGhostSession(GameWindow& window, const DiscImage& disc, const Gtfs
         // The replay (states 10 .. 12 after the pause's Exit): player 1 alone on the ring's laps of this ghost session (0x800A951C;
         // ReplayRaceData, RaceSim pad slot 2), on the same session as the original (the replay's 0x8003F990 / 0x800132D0 write it).
         auto playReplay = [&]() -> bool {
+            if (!ghost.legacyCompatible) return true;
             RaceData replayData = ReplayRaceData(data);
             replayData.shell.courseRecordTarget = nullptr;
             RaceOptions o = raceOptions;
@@ -309,7 +310,8 @@ bool RunArcadeGhostSession(GameWindow& window, const DiscImage& disc, const Gtfs
         in.course = courseName;
         in.ghostOption = menus.Career()[0xB5];
         in.enteredName = arcade::CareerName(menus.Career());
-        in.savedBest = ghost.savedBest != 0;
+        in.savedBest = ghost.legacyCompatible && ghost.savedBest != 0;
+        in.legacyReplaySupported = ghost.legacyCompatible;
         in.ghostLoaded = false; // 0x801D55AA: no ghost card manager
         {
             int16_t g = 0, gi = 0;
@@ -540,7 +542,7 @@ bool RunArcadeRaceSession(GameWindow& window, const DiscImage& disc, const GtfsV
             }
         }
         flow.callerHandlesResults = true;
-        window.AddScript(std::to_string(window.Field() + 1) + ":enter"); // the pre-race panel (ours): the arcade race starts at once
+        flow.startAtOnce = true; // no pre-race panel: the arcade race starts at once
         const RaceViewResult r = RunRaceView(window, panels.get(), disc, vol, data, count, raceOptions, cfg, &flow);
         std::printf("arcade race ended (exit %d, finished %d, position %d, time %s)\n", int(r.exit), int(r.finished), r.position, FormatMs(r.finishTime).c_str());
         if (r.exit == RaceExit::kClosed || window.Closed()) return false;
@@ -560,6 +562,14 @@ bool RunArcadeRaceSession(GameWindow& window, const DiscImage& disc, const GtfsV
             }
         }
         auto playReplay = [&]() -> bool { // the race again from the recorded stream (race_view.h), Esc leaves
+            if (!r.sessionReplay.stream.empty()) {
+                RaceViewConfig c = cfg;
+                c.sessionReplay = &r.sessionReplay;
+                c.replayOut.clear();
+                c.replayEndLeaves = true;
+                const auto rr = RunRaceView(window, panels.get(), disc, vol, data, count, raceOptions, c, nullptr);
+                return rr.exit != RaceExit::kClosed && !window.Closed();
+            }
             if (!replay) return true;
             RaceOptions o = options.race;
             RaceData d;
@@ -637,6 +647,7 @@ bool RunArcadeRaceSession(GameWindow& window, const DiscImage& disc, const GtfsV
 // window was closed.
 bool RunArcadeBattleSession(GameWindow& window, const DiscImage& disc, const GtfsVolume& vol, const ArcadeModeOptions& options, const arcade::ArcadeRaceSetup& setup,
                             const std::string& course, arcade::ArcadeMenus& menus, const RaceMenuAssets* postAssets) {
+    gt2::input::InputSystem::BattlePorts battlePorts(window.Input());
     const std::unique_ptr<Panels> panels = LoadArcadeRacePanels(window.Renderer(), disc, vol);
     std::string courseName;
     for (size_t k = 0; k < 0x20 && setup.raceBlock[0x20 + k]; k++) courseName.push_back(char(setup.raceBlock[0x20 + k]));
@@ -1011,7 +1022,14 @@ int RunArcadeMode(const DiscImage& disc, const GtfsVolume& vol, const ArcadeMode
     uint32_t previousHeld = 0, previousHeld2 = 0;
     int repeatTimer = 0, repeatTimer2 = 0, races = 0;
     const auto fieldTime = std::chrono::nanoseconds(16'683'333);
+    if (std::getenv("GT2_GT4_MENU_TEST") && HasGt4TrackMenu(options.gt4Tracks)) {
+        const char* car = std::getenv("GT2_GT4_MENU_TEST_CAR");
+        RunGt4TrackMenu(window, disc, vol, options, car ? car : "nr32n", 0);
+        return 0;
+    }
+    gt2::input::InputSystem::BattlePorts battlePorts(window.Input(), false);
     for (;;) {
+        battlePorts.Set(screen == Screen::kMenus && (menus.Current() == arcade::ArcadeView::kGame2P || menus.BattleShown()));
         SetArcadeGarageCheatContext([&]() {
             if (screen != Screen::kMenus) return std::string("Enter Arcade Mode first.");
             return menus.AddAllCarsToGarage();
@@ -1021,7 +1039,7 @@ int RunArcadeMode(const DiscImage& disc, const GtfsVolume& vol, const ArcadeMode
         if (!frameOpen) break;
         const int field = window.Field();
         uint32_t held = 0;
-        for (int k : {gt2::keys::kUp, gt2::keys::kDown, gt2::keys::kLeft, gt2::keys::kRight, gt2::keys::kReturn, gt2::keys::kSpace, gt2::keys::kBack, gt2::keys::kEscape, int('S'), int('Q'), int('W'), gt2::keys::kDelete})
+        for (int k : {gt2::keys::kUp, gt2::keys::kDown, gt2::keys::kLeft, gt2::keys::kRight, gt2::keys::kReturn, gt2::keys::kSpace, gt2::keys::kBack, gt2::keys::kEscape, int('S'), int('Q'), int('W'), gt2::keys::kTab, gt2::keys::kDelete})
             if (window.Held(k)) held |= KeyBit(k);
         uint32_t keyPresses = 0;
         for (int k : window.PressedKeys()) keyPresses |= KeyBit(k);
@@ -1181,6 +1199,17 @@ int RunArcadeMode(const DiscImage& disc, const GtfsVolume& vol, const ArcadeMode
                 if(window.Closed())return 0;
                 continue;
             }
+            if(menus.Current()==arcade::ArcadeView::kCourse && menus.SinglePlayerCourses() && HasGt4TrackMenu(options.gt4Tracks) && ((pad.pressed & pad::kSquare) || window.PadPressed(input::ps1::kSquare))) {
+                const std::vector<uint8_t> careerBefore(menus.Career().begin(),menus.Career().end());
+                auto gt4Options=titleScreens.RaceOptions(options);gt4Options.race.manual=menus.Region()[arcade::kSelectionAddress-arcade::kMenuRegionAddress+arcade::Sel::kTransmission]!=0;
+                const auto* selection=menus.Region().data()+arcade::kSelectionAddress-arcade::kMenuRegionAddress;
+                const int level=std::clamp(int(selection[arcade::Sel::kLevel]),0,2);
+                const char carClass="SABC"[std::clamp(int(selection[arcade::Sel::kClass]),0,3)];
+                sfx.reset();RunGt4TrackMenu(window,disc,vol,gt4Options,UnpackCarId(menus.CarId()),menus.CarPaint(),level,carClass);
+                if(!std::equal(careerBefore.begin(),careerBefore.end(),menus.Career().begin(),menus.Career().end()))throw std::logic_error("GT4 catalog changed arcade career");
+                std::printf("GT4 catalog: arcade selection/car/career preserved\n");
+                resetView();carView=std::make_unique<gt2view::MenuCarView>(*renderer,vol);carView->SetFrameSize(TitleAssets::kScreenWidth,TitleAssets::kScreenHeight);carView->LoadMenuReflection();shownCar=0;previousHeld=previousHeld2=0;repeatTimer=repeatTimer2=0;openSound();if(window.Closed())return 0;continue;
+            }
             const arcade::ArcadeMenus::Outcome outcome = menus.Update(pad, &pad2);
             if (outcome == arcade::ArcadeMenus::kMultiplayer) {
                 const auto networkOptions = titleScreens.RaceOptions(options);
@@ -1200,7 +1229,7 @@ int RunArcadeMode(const DiscImage& disc, const GtfsVolume& vol, const ArcadeMode
                 previousHeld = 0;
                 for (int k : {gt2::keys::kUp, gt2::keys::kDown, gt2::keys::kLeft, gt2::keys::kRight,
                               gt2::keys::kReturn, gt2::keys::kSpace, gt2::keys::kBack, gt2::keys::kEscape,
-                              int('S'), int('Q'), int('W'), gt2::keys::kDelete})
+                              int('S'), int('Q'), int('W'), gt2::keys::kTab, gt2::keys::kDelete})
                     if (window.Held(k)) previousHeld |= KeyBit(k);
                 previousHeld2 = GenericButtons(window.Pad2().buttons);
                 repeatTimer = repeatTimer2 = 0;
@@ -1217,6 +1246,9 @@ int RunArcadeMode(const DiscImage& disc, const GtfsVolume& vol, const ArcadeMode
                 for (int id : menus.sounds) sfx->Sound(id);
             }
             prims = menus.Frame();
+            if(menus.Current()==arcade::ArcadeView::kCourse && menus.SinglePlayerCourses() && HasGt4TrackMenu(options.gt4Tracks)) {
+                MenuOtSlot badge;shell::AddText(badge,menuAssets.fonts[1],(VrMode()?"[X LEFT] GT4 CIRCUITS":"[SQUARE / DELETE] GT4 CIRCUITS"),176,442,1,0x70C0FFu,0,shell::TextAlign::kCentre);badge.Emit(prims,0x200);
+            }
             if (outcome == arcade::ArcadeMenus::kEnding) { // result 5 / 6 -> member 5 0x800114E0(1 / 0) -> the title (member 1)
                 if (sfx) sfx->StopMusic();
                 if (!playMovie(menus.EndingRow() == 0 ? kMovieEndingA : kMovieEndingB)) break;

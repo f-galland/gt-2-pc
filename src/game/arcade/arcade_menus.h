@@ -59,6 +59,7 @@ struct ArcadeMenuAssets {
     std::string CarName(uint32_t id) const;
     CourseInfoTable courses; // .crsinfo (the course records' index, 0x80060DC4)
     const DiscImage* disc = nullptr;
+    bool europeanLogos = false;
     const GtfsVolume* vol = nullptr; // the car name logos of the garages' cars (carlogo/, 0x80016FB4) are read when a car is chosen
     std::map<std::string, CoursePicture> coursePictures; // arcade/course_map of every course of the lists (gt2formats/course_map.h)
     static ArcadeMenuAssets Load(const DiscImage& disc, const GtfsVolume& vol, uint8_t language = 1);
@@ -187,6 +188,7 @@ public:
     // The 2PLAYER BATTLE page while it is on screen (its two 3D cars: arcade_battle.h CarShown / Projection / Floor), else null.
     const ArcadeBattlePage* BattleShown() const;
     bool ToggleCockpitFilter();
+    bool SinglePlayerCourses() const { return CourseListKind()<3; }
     ArcadeView Current() const { return stack_.empty() ? ArcadeView::kRoot : stack_.back(); }
     // The menus' VRAM (the assets' + the name logos the car page uploaded); the version changes with every upload.
     const MenuVram& Vram() const { return vram_; }

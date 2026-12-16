@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 
@@ -95,7 +96,35 @@ def model_command(tool):
     return ['dotnet', tool] if tool.suffix.lower() == '.dll' else [tool]
 
 
-def extract_gt4(iso, vol, profiles, needed_codes=None):
+def export_music(read_bgm, output):
+    # MADS v2 group 2 is the racing playlist. Other groups include short event cues.
+    table = read_bgm('ads.inf')
+    if len(table) < 44 or table[:4] != b'MADS' or struct.unpack_from('<I', table, 4)[0] != 2:
+        raise ValueError('Invalid GT4 music catalogue')
+    offset, count = struct.unpack_from('<II', table, 0x14 + 2 * 8)
+    if count != 65 or offset + count * 24 > len(table):
+        raise ValueError('Unexpected GT4 USA racing playlist')
+    output.mkdir(parents=True)
+    for i in range(count):
+        start = struct.unpack_from('<I', table, offset + i * 24 + 4)[0]
+        end = table.find(bytes(1), start)
+        if not start or end <= start:
+            raise ValueError('Invalid GT4 song reference')
+        name = table[start:end].decode('ascii').lower()
+        if not name.endswith('.ads') or '/' in name or chr(92) in name or ':' in name:
+            raise ValueError('Invalid GT4 song filename')
+        data = read_bgm(name)
+        if len(data) < 40:
+            raise ValueError('Truncated GT4 song '+name)
+        magic, size, fmt, rate, channels, block, body, length = struct.unpack_from('<4s5I8x4sI', data)
+        if ((magic, size, fmt, channels, block, body) != (b'SShd', 24, 16, 2, 1024, b'SSbd')
+                or rate not in (44100, 48000) or length != len(data)-40 or not length or length % 2048):
+            raise ValueError('Invalid GT4 music stream '+name)
+        (output/f'{i}.ads').write_bytes(data)
+    print(f'GT4 music: {count} racing tracks', flush=True)
+
+
+def extract_gt4(iso, vol, profiles, needed_codes=None, music=None):
     with iso.open('rb') as stream:
         index = inventory(stream)
         disc = for_toc(profiles, index['toc_fingerprint_sha256'])
@@ -109,13 +138,17 @@ def extract_gt4(iso, vol, profiles, needed_codes=None):
                 raise ValueError('Unverified GT4 CORE image')
             decoded = unpack(core)
             vol.mkdir(parents=True, exist_ok=True)
+            (vol/'CORE.GT4').write_bytes(core)
             (vol/'CORE.elf').write_bytes(build_elf(decoded['entry'], decoded['segments']))
         else:
             vol.mkdir(parents=True, exist_ok=True)
         entries = {e['path']: e for e in index['entries'] if e['kind']}
         specdb = f"specdb/{disc['specdb']}/"
+        if music is not None and disc.get('core', True):
+            bgm = {path.lower(): entry for path, entry in entries.items() if path.lower().startswith('bgm/us/')}
+            export_music(lambda name: extract(stream, bgm['bgm/us/'+name]), music)
         for path, entry in entries.items():
-            if not path.startswith(('car/lod/', 'car/open/', 'car/menu/', specdb)):
+            if not path.startswith(('car/lod/', 'car/open/', 'car/menu/', 'sound/engine/', 'sound/normal0/', 'sound/turbo0/', specdb)):
                 continue
             if needed_codes is not None and path.startswith('car/') and Path(path).name.removesuffix('.pat') not in needed_codes:
                 continue
@@ -125,8 +158,75 @@ def extract_gt4(iso, vol, profiles, needed_codes=None):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(extract(stream, entry))
     source = dict(iso=iso.name, isoBytes=iso.stat().st_size, tocSha256=index['toc_fingerprint_sha256'],
-                  name=disc['name'], catalogueCars=disc['catalogueCars'], core=disc.get('core', True))
+                  name=disc['name'], catalogueCars=disc['catalogueCars'],
+                  core=disc.get('core', True), physics=disc.get('core', True))
     return source, disc
+
+
+def export_engine_audio(vol, tables, pack, manifest, added):
+    def rows(table):
+        return {r['id']: bytes.fromhex(r['hex']) for r in read(tables/(table+'.json'))['rows']}
+
+    def key(row, slot):
+        return int.from_bytes(row[8*slot:8*slot+4], 'little', signed=True)
+
+    generic, parts, engines, turbines, mufflers = map(
+        rows, ('GENERIC_CAR', 'DEFAULT_PARTS', 'ENGINE', 'TURBINEKIT', 'MUFFLER'))
+    by_code, by_id = {}, {}
+    output = pack/'audio'
+    copied = set()
+    for car in added:
+        # DEFAULT_PARTS stores (row, table) pairs in table order starting at BRAKE.
+        defaults = parts[key(generic[car['specId']], 0)]
+        engine = engines[key(defaults, 11)]
+        turbine = turbines.get(key(defaults, 13))
+        muffler = mufflers.get(key(defaults, 19))
+        number = int.from_bytes(engine[24:26], 'little')
+        variant = (4 if turbine and turbine[9] else 0) + (muffler[6] if muffler else 0)
+        exhaust = ('turbo' if variant >= 4 else 'normal') + str(variant % 4)
+        paths = [Path(folder)/f'{number:05}' for folder in ('engine', exhaust)]
+        if not all((vol/'sound'/path).is_file() for path in paths):
+            continue
+        for path in paths:
+            if path in copied:
+                continue
+            data = (vol/'sound'/path).read_bytes()
+            if data[:4] != b'ENGN' or len(data) > 262144:
+                raise ValueError('Invalid GT4 sound bank '+str(path))
+            (output/path).parent.mkdir(parents=True, exist_ok=True)
+            (output/path).write_bytes(data)
+            copied.add(path)
+        by_id[car['id']] = by_code[car['code']] = dict(number=number, variant=variant)
+    if len(by_id) != len(added):
+        raise ValueError('Incomplete GT4 USA engine sound catalogue')
+    for ident, entry in manifest['cars'].items():
+        code = entry.get('gt4Model')
+        if ident not in by_id and code in by_code:
+            by_id[ident] = by_code[code]
+    write(output/'index.json', by_id)
+    print(f'GT4 audio: {len(by_id)} car mappings, {len(copied)} banks', flush=True)
+
+
+def install_physics(vol, pack, disc):
+    if not disc.get('core', True):
+        print('Spec II cars will use GT2 physics. Experimental physics requires GT4 US v1.01.')
+        return
+    tables = """
+        GENERIC_CAR BRAKE BRAKECONTROLLER SUSPENSION ASCC TCSC CHASSIS RACINGMODIFY LIGHTWEIGHT
+        STEER DRIVETRAIN GEAR ENGINE NATUNE TURBINEKIT PORTPOLISH ENGINEBALANCE DISPLACEMENT
+        COMPUTER INTERCOOLER MUFFLER CLUTCH FLYWHEEL PROPELLERSHAFT LSD FRONTTIRE REARTIRE NOS
+        SUPERCHARGER WHEEL WING TIRESIZE TIRECOMPOUND TIREFORCEVOL COURSE RACE DEFAULT_PARTS
+        DEFAULT_PARAM ENEMY_CARS CAR_NAME_american COURSE_NAME_american CAR_VARIATION_american
+        VARIATIONamerican
+    """.split()
+    root = pack/'physics'
+    source = vol/'specdb'/disc['specdb']
+    target = root/'vol/specdb'/disc['specdb']
+    target.mkdir(parents=True)
+    for name in [t+'.dbt' for t in tables] + ['GENERIC_CAR.idi', 'FRONTTIRE.idi', 'REARTIRE.idi']:
+        shutil.copyfile(source/name, target/name)
+    shutil.copyfile(vol/'CORE.GT4', root/'CORE.GT4')
+    write(root/'COMPONENTS.json', dict(format='gt4-native-source-data', version=3, components=['physics']))
 
 
 def build_models(pack, vol, profiles, added, policies, tool, selected=None, source=None):
@@ -228,6 +328,7 @@ def extract_gt2(tool, disc, directory, catalog, logs):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--iso', type=Path, required=True)
+    parser.add_argument('--with-tracks', action='store_true')
     parser.add_argument('--simulation', type=Path, required=True, help='Owned GT2 USA Simulation disc or prepared directory')
     parser.add_argument('--arcade', type=Path, help='Optional owned GT2 USA Arcade disc or prepared directory')
     parser.add_argument('--output', type=Path, required=True, help='New directory under this checkout work/')
@@ -282,7 +383,8 @@ def main():
                  '-p:PDToolsRoot='+str(pdtools),'-p:NuGetAudit=false'], logs/'build-catalog.log')
         catalog_tool = target/'gt4catalog.dll'
     profiles = read(ROOT/'scripts/gt4_profiles.json')
-    source, source_disc = extract_gt4(args.iso, stage/'vol', profiles)
+    source, source_disc = extract_gt4(args.iso, stage/'vol', profiles,
+                                      music=None if args.models else stage/'music')
     specdb = stage/'vol/specdb'/source_disc['specdb']
     command([*model_command(catalog_tool),specdb,stage/'catalog.json','american','--physics'], logs/'catalog.log')
     added_catalog = read(stage/'catalog.json')
@@ -317,6 +419,10 @@ def main():
         native_args.append('--skip-reviewed-cabins')
     script('build_gt4_native.py',native_args,logs/'native.log')
     command([tools['gt4specdbexport'],specdb,stage/'specdb-json'],logs/'specdb-json.log')
+    if source_disc.get('core', True):
+        if not args.models:
+            (stage/'music').rename(pack/'music')
+        export_engine_audio(stage/'vol', stage/'specdb-json', pack, manifest, added)
     wheels = ['--specdb',stage/'specdb-json','--alignment',stage/'native/report.json',
               '--output',stage/'native/native-v16/wheels.json']
     if source_disc.get('core', True):
@@ -327,6 +433,15 @@ def main():
     script('build_gt4_wheels.py',wheels,logs/'wheels.log')
     shutil.copytree(stage/'native/native-v16',pack/'native-v16')
     attach_cockpits(pack)
+    install_physics(stage/'vol', pack, source_disc)
+    if args.with_tracks and not args.models and source_disc.get('core', True):
+        print('Exporting GT4 circuits and AI...', flush=True)
+        native = stage/'course-data'
+        script('import_gt4_tracks.py', ['--iso', args.iso, '--all', '--output', pack/'gt4-tracks',
+               '--native-output', native, '--workers', min(args.workers, 8)], logs/'tracks.log')
+        for folder in ('surfaces', 'environments', 'vol/crs'):
+            (native/folder).rename(pack/'physics'/folder)
+        write(pack/'physics/COMPONENTS.json', dict(format='gt4-native-source-data', version=3, components=['physics','ai']))
     interiors = read(pack/'native-v16/interiors.json')['cars']
     authored = sum(bool({**entry,**interiors.get(car,{})}.get('nativeInterior')) for car,entry in manifest['cars'].items())
     if (not args.models and (len(manifest['cars']) != len(profiles['cars']) + len(added) or

@@ -1,11 +1,15 @@
 #include "gt2view/source_surface167.h"
 #pragma once
+#include "gt2view/course_culling.h"
+#include "gt2view/course_faces.h"
+#include "gt2view/course_visibility.h"
 #include "gt2view/generated_world.h"
 #include "native_cockpit_fit.h"
 #include "gt2view/cockpit_headliner.h"
 #include "gt2view/course_surface.h"
 #include "gt2view/paint_environment.h"
 #include "gt2view/paint_probe_coverage.h"
+#include "gt2view/course_cutout_rate.h"
 #include "gt2view/billboard.h"
 #include "gt2view/course_wall_visibility.h"
 #include "gt2view/cockpit_eye_fit.h"
@@ -66,7 +70,7 @@ public:
     static constexpr uint32_t kBackdropVertexBase = 970'000 + SceneRenderer::kExpandedCarVertices, kBackdropVertexLimit = 30'000, kOverlayVertexBase = 1'000'000 + SceneRenderer::kExpandedCarVertices;
     // This frame's tyre smoke sprites (6 vertices each, at most 256): between the car slots and the backdrop.
     static constexpr uint32_t kSmokeVertexBase = 963'000 + SceneRenderer::kExpandedCarVertices, kSmokeVertexLimit = 6'000;
-    static constexpr uint32_t kMirrorVertexBase = 969'000 + SceneRenderer::kExpandedCarVertices; // the rear-view mirror's background and frame (60 vertices)
+    static constexpr uint32_t kMirrorVertexBase = 969'000 + SceneRenderer::kExpandedCarVertices; // the rear-view mirror's background, optional display quad and frame (up to 66 vertices)
     static_assert(kCarVertexBase + kCarSlots * kCarVertexStride <= kSmokeVertexBase && kSmokeVertexBase + kSmokeVertexLimit <= kBackdropVertexBase);
     static_assert(kCarSlots * 64 <= SceneRenderer::kVramWidth);
     static constexpr uint32_t kOwnRowsBase = 512, kCarClutRow = 736, kOverlayRow = 1024;
@@ -126,6 +130,7 @@ public:
                   const TrackSources* sources = nullptr) {
         if (name == trackName_) return;
         trackName_ = name;
+        importedCourseRanges_.clear();importedCourseVisibility_={};
         courseNight_=sources && (sources->courseFlags & 1);
         PsxVram vram;
         const auto texturePack=sources?sources->texturePack:vol_.Read("crsobj/" + name + ".trp");
@@ -221,7 +226,7 @@ public:
         UpdatePaintProbe(start);
     }
 
-    void UpdatePaintProbe(const std::array<float,3>& eye) {
+    void UpdatePaintProbe(const std::array<float,3>& eye, bool stagger=false) {
         if(!track_)return;
         paintProbeEye_=eye;selectedPaintProbe_=0;
         NativeSceneLighting light;
@@ -255,24 +260,35 @@ public:
         light.stockSky={skyColor_[0],skyColor_[1],skyColor_[2],exposure};
         renderer_.SetNativeSceneLighting(light);
 
+        // Each face has fixed world axes. Refresh all three on a cut or a tunnel transition.
+        const float dx=eye[0]-lastCapture_[0],dy=eye[1]-lastCapture_[1],dz=eye[2]-lastCapture_[2];
+        const bool incremental=stagger && captureValid_ && covered==captureCovered_ && dx*dx+dy*dy+dz*dz<64.f;
+        const unsigned mask=incremental ? 1u<<(captureFace_++%3) : 7u;
+        captureValid_=stagger;
+        captureCovered_=covered;
+        lastCapture_=eye;
         const auto cameras=NativeEnvironmentCameras(eye);
         std::array<std::vector<DrawItem>,3> faces;
         TrackView view;view.eye=eye;view.extendedDistance=180;view.maxDetail=false;
         view.glows=true;view.positionalBillboards=true;
         const auto oldBase=billboardBase_;
         for(size_t face=0;face<3;++face) {
+            if(!(mask & (1u<<face)))continue;
             billboardBase_=SceneRenderer::kPaintProbeVertexBase+uint32_t(face)*kBillboardVertexLimit;
             const auto& m=cameras[face];
             for(size_t k=0;k<3;++k){view.forward[k]=m[k*4+3];view.right[k]=m[k*4]/.31980f;}
             std::vector<DrawItem> blended;
             // As in GT4, far sky artwork is not pasted into the local map. The
             // reduced course views draw actual visible roofs, lamps and scenery.
-            AppendTrackItems(faces[face],blended,m.data(),view);
+            if(stagger && !importedCourseRanges_.empty()) {
+                const float bounds[4]{0,0,1,1};
+                AppendImportedCourse(faces[face],m.data(),bounds,eye.data(),nullptr,false,view.extendedDistance);
+            } else AppendTrackItems(faces[face],blended,m.data(),view);
             faces[face].insert(faces[face].end(),blended.begin(),blended.end());
             for(auto& item:faces[face])item.space=kSpaceMirrorSource;
         }
         billboardBase_=oldBase;
-        renderer_.QueueNativeEnvironment(faces,cameras);
+        renderer_.QueueNativeEnvironment(faces,cameras,mask);
     }
     bool PaintCoveredForAudit(const std::array<float,3>& eye) const {return paintCoverage_.Covered(eye);}
     int PaintProbeKeyForAudit() const {return selectedPaintProbe_;}
@@ -282,6 +298,8 @@ public:
     struct TrackView {
         std::array<float, 3> eye{};          // world metres (x, y up, z)
         bool positionalBillboards = false;
+        bool stereo = false;
+        const float (*stereoWorldVP)[16] = nullptr; // relative-world to clip for both eyes
         std::array<float, 3> right{1, 0, 0}; // camera right axis in world axes (billboards face the camera's yaw)
         std::array<float, 3> forward{0, 0, 1}; // camera forward axis in world axes (the scenery LOD's camera space)
         double projectionDistance = 256;     // the view as a PS1 projection distance on the 320 x 240 frame (scenery LOD: track.h SceneryLodK)
@@ -323,15 +341,22 @@ public:
             renderer_.ClearPaintProbes();paintProbeEyes_.clear();
         }
         stats_ = {};
+        const size_t opaqueStart=opaque.size();
         if (!track_) return;
+        if(!importedCourseRanges_.empty()){AppendImportedCourse(opaque,vp,nullptr,view.eye.data(),view.stereoWorldVP,view.stereo);return;}
         const Track& track = *track_;
         const int camera = view.cameraChunk >= 0 && size_t(view.cameraChunk) < track.chunks.size() ? view.cameraChunk : NearestChunk(view.eye);
         stats_.cameraChunk = camera;
-        std::vector<uint16_t> entries = track.chunks[size_t(camera)].renderList;
+        std::vector<uint16_t> entries;
+        uint32_t authoredMask=0;
+        std::vector<bool> referenceVisible;
+        if(coursePreparation_)entries=courseViews_[size_t(camera)].entries;
+        else {
+        entries = track.chunks[size_t(camera)].renderList;
         // The scenery lists the original draws from this camera chunk, before a Draw Distance extends the list. A broad
         // proxy that wraps the eye but is not authored here is a distant-copy wall (e.g. Apricot's forest backdrop) and
         // would otherwise be depth-drawn over the road.
-        uint32_t authoredMask = track.chunks[size_t(camera)].sceneryMask;
+        authoredMask = track.chunks[size_t(camera)].sceneryMask;
         if (!entries.empty()) {
             authoredMask = 0;
             for (uint16_t e : entries) {
@@ -341,8 +366,12 @@ public:
         }
         if (entries.empty())
             for (size_t i = 0; i < track.chunks.size(); i++) entries.push_back(uint16_t(i));
-        std::vector<bool> authoredVisible(track.chunks.size(),false);
-        for(auto e:entries)if((e&0x3fff)<authoredVisible.size() && (e>>14)<=2)authoredVisible[e&0x3fff]=true;
+        referenceVisible.assign(track.chunks.size(),false);
+        for(auto e:entries)if((e&0x3fff)<referenceVisible.size() && (e>>14)<=2)referenceVisible[e&0x3fff]=true;
+
+        }
+        if(coursePreparation_)authoredMask=courseViews_[size_t(camera)].authoredMask;
+        const auto& authoredVisible=coursePreparation_?courseViews_[size_t(camera)].visible:referenceVisible;
         ExtendTrackEntries(entries,track,view.eye,view.extendedDistance);
         // The camera's screen-down axis for the glow stars (glow.h): forward x right (the PS1 camera frame right, down, forward
         // is right-handed; e.g. forward +z, right -x -> down -y).
@@ -364,7 +393,17 @@ public:
             if (r.opaque.count) {
                 item.firstVertex = r.opaque.first;
                 item.vertexCount = r.opaque.count;
-                opaque.push_back(item);
+                bool merged=false;
+                if(courseBatching_ && opaque.size()>opaqueStart) {
+                    auto& previous=opaque.back();
+                    if(previous.stpPass==0 && std::memcmp(previous.mvp,item.mvp,sizeof(item.mvp))==0) {
+                        const BatchKey key{previous.firstVertex,previous.vertexCount,item.firstVertex,item.vertexCount};
+                        if(const auto found=courseBatches_.find(key);found!=courseBatches_.end()) {
+                            previous.firstVertex=found->second.first;previous.vertexCount=found->second.count;merged=true;
+                        }
+                    }
+                }
+                if(!merged)opaque.push_back(item);
             }
             for (uint32_t m = 0; m < 4; m++) {
                 if (!r.semi[m].count) continue;
@@ -439,14 +478,16 @@ public:
         }
         const std::array<double, 3> eye = {view.eye[0], view.eye[1], view.eye[2]};
         const int32_t projection = int32_t(std::lround(view.projectionDistance));
-        for (size_t instanceIndex=0;instanceIndex<track.sceneryInstances.size();++instanceIndex) {
+        const auto& instanceCandidates=coursePreparation_ && view.extendedDistance==0 && !view.maxDetail
+            ?courseViews_[size_t(camera)].instances:allCourseInstances_;
+        for (size_t instanceIndex:instanceCandidates) {
             const auto& inst=track.sceneryInstances[instanceIndex];
             const std::array<double, 3> offset = {inst.position[0] / 65536.0 - view.eye[0], inst.position[1] / 65536.0 - view.eye[1],
                                                   inst.position[2] / 65536.0 - view.eye[2]};
             const double distanceSquared = offset[0]*offset[0] + offset[1]*offset[1] + offset[2]*offset[2];
             // A positive Draw Distance caps scenery too; the model radius keeps an instance whose near edge is still
             // inside the radius. "Scenery Detail: Max" explicitly keeps every instance except the unauthored proxies below.
-            const double radius = SceneryInstanceRadius(track, inst);
+            const double radius = coursePreparation_?courseInstances_[instanceIndex].radius:SceneryInstanceRadius(track, inst);
             if (!view.maxDetail && BeyondDrawDistance(distanceSquared, view.extendedDistance, radius)) continue;
             // A Draw Distance may reach a distant-copy scenery list; if such a broad proxy surrounds the camera and the
             // PS1 did not author it for this view, keep the authored visibility: its wall otherwise covers the course.
@@ -463,7 +504,7 @@ public:
             if (entry < 0) continue;
             const size_t modelIndex = lods[entry].model;
             const TrackSceneryModel& model = track.sceneryModels[modelIndex];
-            const std::array<float, 16> m = SceneryInstanceMatrix(inst, model);
+            const std::array<float, 16> m = coursePreparation_?courseInstances_[instanceIndex].matrices[size_t(entry)]:SceneryInstanceMatrix(inst, model);
             float mvp[16];
             MultiplyColumnMajor(vp, m.data(), mvp);
             const float instanceDistance=float(std::sqrt(offset[0]*offset[0]+offset[1]*offset[1]+offset[2]*offset[2]));
@@ -535,6 +576,9 @@ public:
         for (const auto& b : blendedItems) blended.push_back(b.second);
     }
     const TrackStats& LastTrackStats() const { return stats_; }
+    void SetCoursePreparation(bool enabled) {coursePreparation_=enabled;}
+    void SetCourseBatching(bool enabled) {courseBatching_=enabled;}
+    size_t CourseBatchVertices() const {return courseBatchVertices_;}
     size_t CourseVertexCount() const {return courseVertexCount_;}
     size_t DroppedCourseVertices() const {return droppedCourseVertices_;}
 
@@ -546,6 +590,11 @@ public:
     // `vp` = the mirror's clip matrix mapped into that rectangle.
     void AppendMirrorTrackItems(std::vector<DrawItem>& opaque, std::vector<DrawItem>& blended, const float* vp, const std::array<float, 3>& eye,
                                 int cameraChunk, float maxDistance, float extendDistance, const float scissor[4]) const {
+        if(!importedCourseRanges_.empty()) {
+            const auto begin=opaque.size();AppendImportedCourse(opaque,vp,scissor,eye.data(),nullptr,false,maxDistance);
+            for(size_t i=begin;i<opaque.size();++i)opaque[i].mirrorView=1;
+            return;
+        }
         if (!track_ || chunkRanges_.size() != track_->chunks.size()) return;
         const Track& track = *track_;
         const int camera = cameraChunk >= 0 && size_t(cameraChunk) < track.chunks.size() ? cameraChunk : NearestChunk(eye);
@@ -601,7 +650,7 @@ public:
     // outlines of (0, 0, 120, 32) and (1, 1, 118, 30) (0x8007E780), inside `rect` (window fractions x0, y0, x1, y1).
     // `border` = one frame pixel in window fractions (x, y). The background carries clearDepth (the course and cars of
     // the mirror are drawn after it); the frame goes to `frame` (drawn after the mirror's scene).
-    void AppendMirrorFrameItems(std::vector<DrawItem>& background, std::vector<DrawItem>& frame, const float rect[4], float horizonY, const float border[2]) {
+    void AppendMirrorFrameItems(std::vector<DrawItem>& background, std::vector<DrawItem>& frame, const float rect[4], float horizonY, const float border[2], const float* hudRect=nullptr) {
         std::vector<SceneVertex> v;
         auto quad = [&](float x0, float y0, float x1, float y1, const std::array<float, 3>& c, float z) {
             const float xs[6] = {x0, x1, x1, x0, x1, x0}, ys[6] = {y0, y0, y1, y0, y1, y1};
@@ -619,6 +668,17 @@ public:
         quad(rect[0], hy, rect[2], rect[3], groundColor_, 0.0f);
         const size_t backgroundCount = v.size();
         const std::array<float, 3> black{0, 0, 0};
+        if(hudRect) {
+            // Render the rear scene once, then project the same panel into both eyes.
+            rect=hudRect;
+            quad(rect[0],rect[1],rect[2],rect[3],{1,1,1},.5f);
+            for(size_t i=backgroundCount;i<v.size();++i) {
+                auto& vertex=v[i];
+                vertex.flags=kMirrorTexture;
+                for(int k=0;k<2;++k)
+                    vertex.texel[k]=((vertex.pos[k]+1)*.5f-rect[k])/(rect[k+2]-rect[k]);
+            }
+        }
         for (int ring = 0; ring < 2; ring++) {
             const float x0 = rect[0] + border[0] * float(ring), y0 = rect[1] + border[1] * float(ring);
             const float x1 = rect[2] - border[0] * float(ring), y1 = rect[3] - border[1] * float(ring);
@@ -631,7 +691,7 @@ public:
         DrawItem item;
         const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
         std::copy(identity, identity + 16, item.mvp);
-        std::copy(rect, rect + 4, item.scissor);
+        if(!hudRect)std::copy(rect, rect + 4, item.scissor);
         item.firstVertex = kMirrorVertexBase;
         item.vertexCount = uint32_t(backgroundCount);
         item.clearDepth = 1;
@@ -639,7 +699,14 @@ public:
         background.push_back(item);
         item.clearDepth = 0;
         item.firstVertex = kMirrorVertexBase + uint32_t(backgroundCount);
-        item.vertexCount = uint32_t(v.size() - backgroundCount);
+        if(hudRect) {
+            item.mirrorView=0;
+            item.vertexCount=6;
+            frame.push_back(item);
+            item.firstVertex+=6;
+            std::copy_n(hudRect,4,item.scissor);
+        }
+        item.vertexCount = uint32_t(v.size() - backgroundCount - (hudRect ? 6 : 0));
         frame.push_back(item);
     }
 
@@ -721,6 +788,26 @@ public:
                 self(self,*p,mid,*other,depth-1);self(self,mid,*q,*other,depth-1);
             };
             for(size_t i=0;i+2<shadow.size();i+=3)subdivide(subdivide,shadow[i],shadow[i+1],shadow[i+2],8);
+            // Extend the soft ground shadow to the tyre contact patches.
+            for (size_t w=0;w<4 && wheelRanges[w][1];++w) {
+                float halfWidth=0;
+                for (uint32_t i=0;i<wheelRanges[w][1];++i)
+                    halfWidth=std::max(halfWidth,std::abs(vertices[wheelRanges[w][0]+i].pos[0]));
+                SceneVertex centre{};
+                centre.pos[0]=wheelCentres[w][0];
+                centre.pos[1]=CarShadowHeight(model);
+                centre.pos[2]=wheelCentres[w][2];
+                for (int c=0;c<3;++c) centre.color[c]=1.f;
+                auto edge=[&](int i) {
+                    const float a=float(i%12)*.523598776f;
+                    SceneVertex v=centre;
+                    v.pos[0]+=std::cos(a)*(halfWidth+.08f);
+                    v.pos[2]+=std::sin(a)*raceWheels->radius[w>>1];
+                    for (int c=0;c<3;++c) v.color[c]=0;
+                    return v;
+                };
+                for (int i=0;i<12;++i) vertices.insert(vertices.end(),{centre,edge(i+1),edge(i)});
+            }
             if(vertices.size()>kCarVertexStride)throw std::runtime_error("road shadow exceeds car slot");
         }
         renderer_.SetVertices(kCarVertexBase + slot * kCarVertexStride, vertices);
@@ -824,6 +911,15 @@ public:
                     well[3]=std::max(well[3],std::sqrt(p[1]*p[1]+p[2]*p[2]));
                     well[4]=std::max(well[4],2.f*std::abs(p[0]));
                 }
+                auto& tread=slots_.back().tread[w];
+                if (raceWheels) {
+                    for (uint32_t v=wheelRanges[w][0];v<wheelRanges[w][0]+wheelRanges[w][1];++v) {
+                        const auto& p=vertices[v].pos;
+                        if (std::hypot(p[1],p[2]) >= .9f*well[3]) tread.push_back({p[0],p[1],p[2]});
+                    }
+                    std::sort(tread.begin(),tread.end());
+                    tread.erase(std::unique(tread.begin(),tread.end()),tread.end());
+                }
                 slots_.back().wheelBumpStop[w]=ModelWheelBumpStop(shell,well);
             }
         }
@@ -873,6 +969,202 @@ public:
         // 1 those of materials with gt2pc.reflection in their extras, 2 all.
         int reflection = 1;
     };
+    struct CourseMeshRange {
+        int visibilityModel=-1;
+        uint32_t first=0, count=0;
+        bool sky=false,blend=false,fullRate=false;
+        uint32_t state=0;float gain=1;std::array<float,4> fog{};
+        std::array<float,3> minimum{}, maximum{};
+    };
+    std::vector<CourseMeshRange> UseCourseGeometry(const GltfMesh& mesh) {
+#ifndef __EMSCRIPTEN__
+        // Imported geometry replaces the course and owns its generated atlas.
+        renderer_.BeginGeneratedTextures();
+#endif
+        for(const auto& mat:mesh.materials)if(mat.coursePass){renderer_.SetCourseLighting(mat.courseLight,mat.courseSpecular,mat.courseGlare);break;}
+        importedCourseVisibility_=mesh.courseVisibility;
+        size_t count=mesh.TriangleCount()*3;
+        if(count+12>SceneRenderer::kImportedCourseVertexLimit) throw std::runtime_error("imported course exceeds dedicated vertex budget");
+        const uint32_t courseBase=count+12>kTrackVertexLimit?SceneRenderer::kImportedCourseVertexBase:0;
+        std::vector<uint32_t> bases(mesh.images.size(),UINT32_MAX);
+        std::vector<std::array<unsigned,2>> alphaRange(mesh.images.size(),{255,0});
+        for(size_t i=0;i<mesh.images.size();i++) {
+            const auto& img=mesh.images[i];
+            if(img.width<=0 || img.height<=0)throw std::runtime_error("imported course has invalid texture");
+            const size_t texels=size_t(img.width)*size_t(img.height);
+            #ifdef __EMSCRIPTEN__
+            const uint64_t textureStorage=texels+11;
+#else
+            const uint64_t textureStorage=11;
+#endif
+            if(uint64_t(externalTexelsUsed_)+textureStorage>SceneRenderer::kVrHandTexelBase)
+                throw std::runtime_error("imported course exceeds texture budget");
+            std::vector<uint32_t> rgba(texels);
+            for(size_t k=0;k<texels;k++) {
+                const auto* px=&img.rgba[k*4];
+                alphaRange[i][0]=std::min(alphaRange[i][0],unsigned(px[3]));alphaRange[i][1]=std::max(alphaRange[i][1],unsigned(px[3]));
+                rgba[k]=uint32_t(px[0])|(uint32_t(px[1])<<8)|(uint32_t(px[2])<<16)|(uint32_t(px[3])<<24);
+            }
+            bases[i]=externalTexelsUsed_;
+            #ifndef __EMSCRIPTEN__
+            renderer_.UploadCompactCourseTexture(externalTexelsUsed_,uint32_t(img.width),uint32_t(img.height),rgba.data());
+#else
+            renderer_.UploadExternalTexture(externalTexelsUsed_,uint32_t(texels),rgba.data());
+#endif
+#ifndef __EMSCRIPTEN__
+            externalTexelsUsed_+=11;
+#else
+            externalTexelsUsed_+=uint32_t(texels)+11;
+#endif
+        }
+        std::vector<SceneVertex> vertices;vertices.reserve(count);
+        std::vector<CourseMeshRange> ranges;
+        for(const auto& p:mesh.primitives) {
+            if(p.indices.empty())continue;
+            const auto* mat=p.material>=0?&mesh.materials.at(size_t(p.material)):nullptr;
+            const int image=mat?mat->baseColorImage:-1;
+            CourseMeshRange range;range.visibilityModel=p.courseSlot==1?p.courseModel:-1;range.first=uint32_t(vertices.size());range.sky=p.nodeName=="GT4Sky";
+            if(mat && mat->coursePass) {
+                range.blend=mat->alphaBlend;range.fog=mat->courseFog;range.gain=mat->courseGain;
+                range.state=0x80000000u|uint32_t(mat->courseAlphaFunc+1)|(uint32_t(mat->courseAlphaRef)<<4)|(uint32_t(mat->courseFogAmount)<<12);
+                if(range.fog[3]>0)range.state|=0x40000000u;
+                if(mat->courseFailure)range.state|=0x20000000u;
+                if(mat->courseSpecPower)range.state|=0x10000000u|(mat->courseSpecPower>8?0x00100000u:0u);
+                if(mat->courseRgbOnly)range.state|=0x08000000u;
+                if(mat->courseBlendEquation==0x58)range.state|=0x04000000u;
+                if(mat->courseBlendEquation==0x48)range.state|=0x00200000u;
+                if(mat->courseKind==1)range.state|=0x01000000u;
+                if(mat->courseKind==2)range.state|=0x02000000u;
+            }
+            if(mat && mat->coursePass) {
+                float lo=1e30f,hi=-1e30f;
+                for(const auto& vertex:p.vertices){lo=std::min(lo,vertex.color[3]);hi=std::max(hi,vertex.color[3]);}
+                // Untextured strips use vertex coverage alone for the GS alpha test.
+                const auto alpha = image >= 0 && p.hasUvs ? alphaRange.at(size_t(image))
+                                                        : decltype(alphaRange)::value_type{255, 255};
+                if(!std::getenv("GT2_AUDIT_KEEP_EMPTY_COURSE_PASSES") &&
+                   CourseAlphaPassInvisible(alpha[0],alpha[1],lo,hi,mat->courseAlphaFunc,mat->courseAlphaRef,mat->courseFailure))continue;
+                range.fullRate=CourseCutoutFullRate(alpha[0],alpha[1],lo,hi,mat->courseAlphaFunc,mat->courseAlphaRef);
+            }
+            range.minimum.fill(1e30f);range.maximum.fill(-1e30f);
+            std::vector<std::vector<uint32_t>> spatialBatches;
+            if(!range.sky && !range.blend && p.indices.size()>192) {
+                // GT4 material batches can span kilometres. Keep triangles intact,
+                // partition only opaque/alpha-tested geometry into local 24 m cells.
+                std::map<std::pair<int,int>,std::vector<uint32_t>> cells;
+                for(size_t tri=0;tri+2<p.indices.size();tri+=3) {
+                    double x=0,z=0;for(size_t k=0;k<3;++k){const auto& v=p.vertices.at(p.indices[tri+k]);x+=v.position[0];z+=v.position[2];}
+                    auto& indices=cells[{int(std::floor(x/(3*24.))),int(std::floor(z/(3*24.)))}];
+                    indices.insert(indices.end(),p.indices.begin()+tri,p.indices.begin()+tri+3);
+                }
+                for(auto& [cell,indices]:cells){(void)cell;spatialBatches.push_back(std::move(indices));}
+            } else spatialBatches.push_back(p.indices);
+            for(const auto& batch:spatialBatches) {
+            range.first=uint32_t(vertices.size());range.minimum.fill(1e30f);range.maximum.fill(-1e30f);
+            const bool checkSides=mat && mat->coursePass && mat->doubleSided && !range.sky &&
+                                  !range.blend && !mat->courseFailure && mat->courseKind==0;
+            const auto paired=checkSides ? PairedCourseFaces(p.vertices,batch) : std::vector<bool>{};
+            for(auto index:batch) {
+                const auto& v=p.vertices.at(index);SceneVertex o{};o.coverage=v.color[3];
+                for(size_t k=0;k<3;k++) {
+                    o.pos[k]=v.position[k]*(range.sky?1000.0f:1.0f);o.color[k]=mat && mat->courseSpecPower?v.normal[k]:v.color[k]*(mat?mat->baseColorFactor[k]:1.0f);
+                    range.minimum[k]=std::min(range.minimum[k],o.pos[k]);range.maximum[k]=std::max(range.maximum[k],o.pos[k]);
+                }
+                if(image>=0 && p.hasUvs) {
+                    const auto& img=mesh.images.at(size_t(image));
+                    o.texel[0]=v.uv[0]*float(img.width);o.texel[1]=v.uv[1]*float(img.height);
+                    o.page=bases.at(size_t(image));o.clut=uint32_t(img.width)|(uint32_t(img.height)<<16);
+                    o.flags=kTextured|kExternalTexture|kGeneratedMipTexture;
+#ifndef __EMSCRIPTEN__
+                    o.flags|=kCompactCourseTexture;
+#endif
+                    if(mat->clampU)o.flags|=kModelClampU;
+                    if(mat->clampV)o.flags|=kModelClampV;
+                    if(mat->explicitOpaque)o.flags|=kModelOpaque;
+                }
+                if(range.blend)o.flags|=kModelBlend;
+                if((mat && !mat->doubleSided) || (!paired.empty() && paired.at((vertices.size()-range.first)/3)))
+                    o.flags|=kCullBack;
+                vertices.push_back(o);
+            }
+            range.count=uint32_t(vertices.size())-range.first;ranges.push_back(range);
+            }
+        }
+        if(std::any_of(ranges.begin(),ranges.end(),[](const auto& r){return (r.state&0x01000000u)!=0;})) {
+            const float gain=mesh.materials.empty()?1:mesh.materials.front().courseGain;
+            for(int pass=0;pass<2;++pass) {
+                CourseMeshRange r;r.first=uint32_t(vertices.size());r.count=6;r.blend=true;r.gain=gain;
+                r.state=0x80400002u|(pass?0x00800000u:0u);
+                const float xy[6][2]={{-1,-1},{1,-1},{1,1},{-1,-1},{1,1},{-1,1}};
+                for(const auto& point:xy){SceneVertex v{};v.pos[0]=point[0];v.pos[1]=point[1];v.texel[0]=(point[0]+1)*.5f;v.texel[1]=(point[1]+1)*.5f;v.coverage=float(pass);vertices.push_back(v);}
+                ranges.push_back(r);
+            }
+        }
+        // Static scenery never reserves any car slot. Keep collision triangles in Track only.
+        renderer_.SetVertices(courseBase,vertices);
+        renderer_.IndexCourse(courseBase,vertices);
+        courseVertexCount_=vertices.size();
+        for(auto& range:ranges)range.first+=courseBase;
+        chunkRanges_.assign(chunkRanges_.size(),{});extendedChunkRanges_=chunkRanges_;
+        modelRanges_.assign(modelRanges_.size(),{});
+        std::printf("GT4 course geometry: %zu vertices, %zu ranges, %zu textures; car slots unchanged\n",vertices.size(),ranges.size(),mesh.images.size());
+        importedCourseRanges_=ranges;
+        // Preserve submission order within each pass without rescanning all
+        // ranges for every pass, eye, reflection and mirror.
+        std::stable_sort(importedCourseRanges_.begin(),importedCourseRanges_.end(),
+            [](const auto& a,const auto& b){return CoursePhase(a)<CoursePhase(b);});
+        return ranges;
+    }
+
+    static int CoursePhase(const CourseMeshRange& r) {
+        return (r.state&0x01000000u)?5:(r.state&0x00800000u)?4:(r.state&0x02000000u)?3:
+               (r.state&0x00400000u)?2:r.blend?1:0;
+    }
+
+    void AppendImportedCourse(std::vector<DrawItem>& items,const float* vp,const float* scissor=nullptr,const float* eye=nullptr,const float (*stereoWorldVP)[16]=nullptr,bool stereo=false,float distanceLimit=0) const {
+        const auto visible=(!std::getenv("GT2_AUDIT_ENABLE_COURSE_VISIBILITY") || std::getenv("GT2_AUDIT_NO_COURSE_VISIBILITY"))?std::vector<uint8_t>{}:CourseVisibleModels(importedCourseVisibility_,eye);
+        const size_t begin=items.size();
+        const float xmin=scissor?scissor[0]*2-1:-1, xmax=scissor?scissor[2]*2-1:1;
+        const float ymin=scissor?scissor[1]*2-1:-1, ymax=scissor?scissor[3]*2-1:1;
+        float eyeClip[2][16]{};
+        if(stereoWorldVP)for(int e=0;e<2;++e)for(int c=0;c<4;++c)for(int row=0;row<4;++row)for(int k=0;k<4;++k)
+            eyeClip[e][c*4+row]+=stereoWorldVP[e][k*4+row]*vp[c*4+k];
+        for(const auto& r:importedCourseRanges_) {
+            if(scissor && CoursePhase(r)>=2)break;
+            if(!visible.empty() && r.visibilityModel>=0 && size_t(r.visibilityModel)<visible.size() && !visible[size_t(r.visibilityModel)])continue;
+            const bool quad=(r.state&0x00400000u)!=0;
+            if(distanceLimit>0 && distanceLimit<1e10f && !r.sky && !quad && eye) {
+                float distance2=0;
+                for(int k=0;k<3;++k) {
+                    const float d=eye[k]-std::clamp(eye[k],r.minimum[k],r.maximum[k]);
+                    distance2+=d*d;
+                }
+                if(distance2>distanceLimit*distanceLimit)continue;
+            }
+            float skyVp[16];const float* matrix=vp;
+            if(r.sky && eye) {
+                std::copy(vp,vp+16,skyVp);
+                for(size_t row=0;row<4;row++)for(size_t k=0;k<3;k++)skyVp[12+row]+=vp[k*4+row]*eye[k];
+                matrix=skyVp;
+            }
+            // AABB support against clip planes: same conservative rejection as
+            // transforming all eight corners, without eight matrix multiplies.
+            auto outsideView=[&](const float* clip) {return CourseBoundsOutside(r.minimum,r.maximum,clip,xmin,xmax,ymin,ymax);};
+            // A VR world transform is NOT a mono clip matrix. Keep any range
+            // visible to either eye; callers without eye matrices stay conservative.
+            const bool outside=!quad && !r.sky && (stereo ? (stereoWorldVP && outsideView(eyeClip[0]) && outsideView(eyeClip[1])) : outsideView(matrix));
+            if(outside && !quad)continue;
+            if(!r.sky && items.size()>begin && items.back().courseState==r.state && items.back().softParticle==(r.fullRate?2u:0u) && items.back().nativeModelRotation==r.fog && items.back().blend==(r.blend?kBlendAlpha:kBlendOpaque) && items.back().firstVertex+items.back().vertexCount==r.first) {
+                items.back().vertexCount+=r.count;continue;
+            }
+            DrawItem item;item.firstVertex=r.first;item.vertexCount=r.count;
+            item.courseState=r.state;item.courseGain=r.gain;item.nativeModelRotation=r.fog;item.softParticle=r.fullRate?2u:0u;
+            if(r.blend){item.blend=kBlendAlpha;item.stpPass=3;}
+            std::copy(matrix,matrix+16,item.mvp);if(scissor)std::copy(scissor,scissor+4,item.scissor);
+            items.push_back(item);
+        }
+    }
+
     int UseExternalCar(const std::string& id, const ExternalCar& car) {
         for (size_t i = 0; i < slots_.size(); i++)
             if (slots_[i].id == id) return int(i);
@@ -1198,11 +1490,13 @@ public:
     }
 
     // The same fitted wheel matrix is used by drawing and road-contact fitting.
-    void CarWheelMatrix(int slot,size_t w,const std::array<std::array<float,16>,4>* wheelModels,float* model) const {
+    void CarWheelMatrix(int slot,size_t w,const std::array<std::array<float,16>,4>* wheelModels,float* model,float* axleOffset=nullptr) const {
         const auto& s=slots_[size_t(slot)];
                     const float rest[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, s.wheelCentres[w][0], s.wheelCentres[w][1], s.wheelCentres[w][2], 1};
                     std::copy_n(rest,16,model);
                     if (wheelModels) std::copy((*wheelModels)[w].begin(), (*wheelModels)[w].end(), model);
+                    if (wheelModels && s.hasRaceWheels)
+                        model[13]=std::min(model[13],s.raceWheels.radius[w>>1]);
                     if (UsesGt4(slot) && !HasAuthoredCar(slot)) {
                         const auto& car=gt4Cars_[size_t(slot)];
                         if(!wheelModels && car.nativeWheelPose)
@@ -1218,6 +1512,8 @@ public:
                             // a second time pushes the wheels into the road.
                             const float support=well[4]*.5f*std::abs(model[1])+well[3]*std::hypot(model[5],model[9]);
                             model[13]+=support-s.raceWheels.radius[w>>1];
+                            if(axleOffset)*axleOffset=support-s.raceWheels.radius[w>>1];
+                            model[13]=std::min(model[13],car.wheelBumpStop[w]-std::max(0.f,support-well[3]));
                         } else {
                             model[13]+=car.wheelYShift[w];
                             model[13]=std::min(model[13],car.wheelBumpStop[w]);
@@ -1233,7 +1529,7 @@ public:
                             model[4+row]*=car.wheelScale[w];model[8+row]*=car.wheelScale[w];
                         }
                     }
-                    if (!UsesGt4(slot) && wheelModels) {
+                    if ((!UsesGt4(slot) || HasAuthoredCar(slot)) && wheelModels) {
                         const auto& well=s.cockpit.wheelWells[w];
                         // Stock shells have tight authored arches too. Keep the
                         // presentation tyre below the wing at full compression
@@ -1252,14 +1548,14 @@ public:
     // Stock arch limits and road contact must be solved together on landing.
     // The sampler returns vertical clearance, or infinity outside the surface.
     template<class Clearance>
-    void FitCarRoadContact(int slot,float* world,std::array<std::array<float,16>,4>& wheels,Clearance clearance) const {
+    void FitCarRoadContact(int slot,float* world,std::array<std::array<float,16>,4>& wheels,Clearance clearance,unsigned grounded) const {
         if(!slots_[size_t(slot)].hasRaceWheels || world[5]<.5f)return;
         const auto point=[&](const std::array<float,3>& p){
             std::array<float,3> q{};
             for(size_t r=0;r<3;++r)q[r]=world[12+r]+world[r]*p[0]+world[4+r]*p[1]+world[8+r]*p[2];
             return q;
         };
-        const auto bottomAt=[&](size_t w,const auto& axleModels){
+        const auto bottomAt=[&](size_t w,const auto& axleModels,bool mesh=false){
             float model[16];CarWheelMatrix(slot,w,&axleModels,model);
             const auto centre=point({model[12],model[13],model[14]});
             const float h=clearance(centre);
@@ -1273,6 +1569,21 @@ public:
             const auto dot=[&](const std::array<float,3>& a){return a[0]*normal[0]+a[1]*normal[1]+a[2]*normal[2];};
             const float by=dot(basis[1]),bz=dot(basis[2]),length=std::hypot(by,bz);
             if(length<.001f)return std::numeric_limits<float>::infinity();
+            const auto& points=slots_[size_t(slot)].tread[w];
+            if (mesh && !points.empty()) {
+                // Find the lowest tread vertex at the current steering and spin angles.
+                const float bx=dot(basis[0]);
+                float low=std::numeric_limits<float>::infinity();
+                std::array<float,3> contact{};
+                for (const auto& p:points) {
+                    const float y=bx*p[0]+by*p[1]+bz*p[2];
+                    if (y<low) {low=y;contact=p;}
+                }
+                auto q=centre;
+                for (size_t r=0;r<3;++r)
+                    for (size_t c=0;c<3;++c) q[r]+=basis[c][r]*contact[c];
+                return clearance(q);
+            }
             const auto& well=slots_[size_t(slot)].cockpit.wheelWells[w];
             float bottom=1e9f;
             for(float side:{-1.f,1.f}){
@@ -1285,21 +1596,29 @@ public:
         float lift=0;
         const auto& support=UsesGt4(slot)?gt4Cars_[size_t(slot)].roadSupport:slots_[size_t(slot)].roadSupport;
         for(const auto& p:support)lift=std::max(lift,.005f-clearance(point(p)));
-        if(!UsesGt4(slot)){
+        {
             // Raising only a raw axle is ineffective once its arch clamp is
             // reached. First ensure the highest permitted tyre clears ground.
             auto limits=wheels;
-            for(auto& wheel:limits)wheel[13]=1e4f;
-            for(size_t w=0;w<4;++w)lift=std::max(lift,.002f-bottomAt(w,limits));
+            // At the suspension travel floor the axle offset equals the tyre radius.
+            for(size_t w=0;w<4;++w)limits[w][13]=slots_[size_t(slot)].raceWheels.radius[w>>1];
+            for(size_t w=0;w<4;++w) {
+                lift=std::max(lift,-bottomAt(w,limits));
+                // Release compression from the visible stop, not from an axle
+                // already hidden inside the wing by the travel clamp.
+                float axle[16],offset=0;
+                CarWheelMatrix(slot,w,&limits,axle,&offset);
+                wheels[w][13]=std::min(wheels[w][13],axle[13]-offset);
+            }
         }
         const float localLift=lift/world[5];
         for(size_t r=0;r<3;++r)world[12+r]+=world[4+r]*localLift;
         for(auto& wheel:wheels)wheel[13]-=localLift;
         for(size_t w=0;w<4;++w)for(int pass=0;pass<2;++pass){
-            const float bottom=bottomAt(w,wheels);
-            // Correct penetration only. An airborne wheel must retain its gap.
-            if(bottom>=.002f)break;
-            wheels[w][13]+=(.002f-bottom)/world[5];
+            const float bottom=bottomAt(w,wheels,true);
+            if (!std::isfinite(bottom) || std::abs(bottom)<.0002f) break;
+            if (bottom>0 && (!(grounded & (1u<<w)) || bottom>.06f)) break;
+            wheels[w][13]-=bottom/world[5];
         }
     }
 
@@ -1425,7 +1744,7 @@ public:
     // The original body with transparent glazing and an interior roof lining.
     // It has a separate immutable range: reflections and other cars sharing this slot cannot overwrite it.
     void AppendCockpitBodyItems(std::vector<DrawItem>& items, int slot, const float* mvp, uint32_t paint,
-                                const std::array<std::array<float,16>,4>* wheelModels=nullptr, bool replaceSteering=false,uint32_t brakeLit=0) const {
+                                const std::array<std::array<float,16>,4>* wheelModels=nullptr, bool replaceSteering=false,uint32_t brakeLit=0,bool clearGlass=false) const {
         if (slot < 0 || size_t(slot) >= slots_.size()) return;
         UpdateGt4Paint(slot,paint);
         const Slot& s = slots_[size_t(slot)];
@@ -1436,7 +1755,7 @@ public:
             item.cabinDepth=true;item.nativeModelRotation=s.nativeModelRotation;
             std::copy(mvp, mvp + 16, item.mvp);
             for(const auto& range:car.cabinRanges) {
-                if(replaceSteering && range.steering)continue;
+                if((replaceSteering && range.steering) || (clearGlass && range.glazing))continue;
                 item.firstVertex=SceneRenderer::kModelSetVertexBase+uint32_t(slot)*SceneRenderer::kModelSetVertexStride+range.first;
                 item.vertexCount=range.count;item.blend=range.alpha?kBlendAlpha:kBlendOpaque;
                 item.stpPass=range.alpha?3u:0u;items.push_back(item);
@@ -1683,7 +2002,9 @@ private:
     std::vector<PaintProbe> paintProbeEyes_;
     PaintProbeCoverage paintCoverage_;
     int selectedPaintProbe_=-1;
-    std::array<float,3> paintProbeEye_{};
+    std::array<float,3> paintProbeEye_{}, lastCapture_{};
+    bool captureValid_=false, captureCovered_=false;
+    unsigned captureFace_=0;
     bool courseNight_=false;
     struct NativeLamp {std::array<float,3> point;uint32_t colour;};
     std::vector<NativeLamp> nativeLights_;
@@ -1705,7 +2026,7 @@ private:
         uint32_t opaqueCount = 0, cockpitOpaqueCount = 0;
         uint32_t cockpitReflectionFirst=0,cockpitReflectionCount=0;
         uint32_t surfaceReflectionCount=0,cockpitSurfaceReflectionCount=0;
-        struct CabinRange {uint32_t first,count;bool alpha,steering;};
+        struct CabinRange {uint32_t first,count;bool alpha,steering;bool glazing=false;};
         std::vector<CabinRange> cabinRanges;
         std::vector<AuthoredRange> authoredRanges;
         std::array<AuthoredControl,3> authoredControls;
@@ -1833,7 +2154,7 @@ private:
                 continue;
             }
             if(range.lampStates)state.cabinLamps.push_back({range.first,range.count,range.lampStates,range.alpha?kBlendAlpha:kBlendOpaque});
-            else state.cabinRanges.push_back({range.mirror>=0?range.fallbackFirst:range.first,range.count,range.alpha,false});
+            else state.cabinRanges.push_back({range.mirror>=0?range.fallbackFirst:range.first,range.count,range.alpha,false,range.glazing});
         }
         std::printf("Authored car: %s, %u immutable vertices, explicit eye %.3f %.3f %.3f, no procedural fitting\n",
             state.sourceId.c_str(),state.count,car.fit.eye[0],car.fit.eye[1],car.fit.eye[2]);
@@ -2106,6 +2427,13 @@ private:
                 wheelZShift[w]=fitted[2]-well[2];wheelWidthScale[w]=fitted[4]/well[4];
                 well=fitted;
                 wheelBumpStop[w]=ModelWheelBumpStop(painted,well);
+                // A replacement can narrow the donor's travel envelope, never extend it.
+                const auto& donor=slots_[size_t(slot)];
+                if(donor.hasRaceWheels && donor.wheelBumpStop[w]<1e8f) {
+                    const float room=donor.wheelBumpStop[w]-donor.cockpit.wheelWells[w][1];
+                    wheelBumpStop[w]=std::min(wheelBumpStop[w],well[1]+std::max(0.f,room));
+                }
+                if(wheelBumpStop[w]>=1e8f)wheelBumpStop[w]=well[1];
                 if(std::getenv("GT2_AUDIT_WHEEL_COLOR"))std::printf("GT4 wheel %zu radius %.4f bump stop %.4f\n",w,well[3],wheelBumpStop[w]);
             }
             // Stage everything first; a failed import must leave the stock slot
@@ -2452,6 +2780,7 @@ private:
                 }
                 return false;
             };
+            std::vector<uint8_t> cabinGlass;
             auto append = [&](const GltfMesh& originalMesh, bool seated) {
                 GltfMesh maskedMesh;const GltfMesh* selected=&originalMesh;
                 std::vector<std::vector<size_t>> carrierFaces(originalMesh.primitives.size());
@@ -3211,6 +3540,9 @@ private:
                         }
                     }
                     const uint32_t primitiveFirst=uint32_t(vertices.size());
+                    const bool paneMaterial=seated && alphaBlend && textured && mat && !mat->interiorOnly &&
+                        !mat->lampStates && mat->wheelAttachment<0 && !mat->rearView && mirrorPatches.empty() &&
+                        ClassifyNeutralOverlay(mesh.images[size_t(image)]).translucent;
                     bool interiorSurface=false,cabinSurface=false,physicalBackface=false;
                     for (size_t corner=0;corner<indices.size();++corner) {
                         if(corner%3==0) {
@@ -3350,6 +3682,17 @@ private:
                                 if(mat->nativeDepthWrite)out.flags|=kNativeBlendDepthWrite;
                             }
                             if(!mat->lampStates) {if(seated)state.cockpitGlass=true;else state.glass=true;}}
+                        if(paneMaterial && corner%3==2 && vertices.size()>=primitiveFirst+2) {
+                            const auto& a=vertices[vertices.size()-2].pos;
+                            const auto& b=vertices.back().pos;
+                            const float y=(a[1]+b[1]+out.pos[1])/3.f;
+                            const float z=(a[2]+b[2]+out.pos[2])/3.f;
+                            if(y>=importedFit.dashboardY-.06f && y<=importedFit.roofY+.02f &&
+                               z>=closedNativeFront-.1f && z<=importedFit.rearWindowZ+.1f) {
+                                cabinGlass.resize(vertices.size()+1);
+                                std::fill_n(cabinGlass.end()-3,3,1);
+                            }
+                        }
                         vertices.push_back(out);
                         nativeVertices.push_back(attribute);
                         if (textured && p.hasNormals && !blackInterior && mat &&
@@ -3387,9 +3730,12 @@ private:
             const auto partition=[&](size_t first) {
                 std::vector<SceneVertex> sorted;std::vector<NativeModelVertex> attributes;
                 size_t opaque=0;
+                std::vector<uint8_t> panes;
                 for(int blend=0;blend<2;++blend)for(size_t i=first;i<vertices.size();++i)if(bool(vertices[i].flags & kModelBlend)==bool(blend)) {
+                    if(first)panes.push_back(i<cabinGlass.size() && cabinGlass[i]);
                     sorted.push_back(vertices[i]);attributes.push_back(nativeVertices[i]);if(!blend)++opaque;
                 }
+                if(first)cabinGlass.swap(panes);
                 std::copy(sorted.begin(),sorted.end(),vertices.begin()+ptrdiff_t(first));
                 std::copy(attributes.begin(),attributes.end(),nativeVertices.begin()+ptrdiff_t(first));return uint32_t(opaque);
             };
@@ -3421,8 +3767,9 @@ private:
             for(uint32_t i=exteriorCount;i<exteriorCount+cockpitCount;++i) {
                 const bool alpha=(vertices[i].flags & kModelBlend)!=0,steering=(vertices[i].flags & kNativeSteering)!=0;
                 auto& ranges=state.cabinRanges;
-                if(ranges.empty() || ranges.back().alpha!=alpha || ranges.back().steering!=steering)
-                    ranges.push_back({i,0,alpha,steering});
+                const bool pane=alpha && !steering && i-exteriorCount<cabinGlass.size() && cabinGlass[i-exteriorCount];
+                if(ranges.empty() || ranges.back().alpha!=alpha || ranges.back().steering!=steering || ranges.back().glazing!=pane)
+                    ranges.push_back({i,0,alpha,steering,pane});
                 ++ranges.back().count;
             }
             append(car.reflections,false);
@@ -3456,7 +3803,7 @@ private:
             for (const auto& upload:uploads) renderer_.UploadExternalTexture(upload.base,uint32_t(upload.texels.size()),upload.texels.data());
             renderer_.SetVertices(SceneRenderer::kModelSetVertexBase+uint32_t(slot)*SceneRenderer::kModelSetVertexStride,vertices);
             if(nativeVertices.size()!=vertices.size())throw std::runtime_error("native model attribute alignment");
-            renderer_.SetNativeModelVertices(uint32_t(slot)*SceneRenderer::kModelSetVertexStride,nativeVertices);
+            renderer_.SetNativeModelVertices(uint32_t(slot)*SceneRenderer::kModelSetVertexStride,nativeVertices,&vertices);
             if(car.nativeMaterials.size()>SceneRenderer::kNativeMaterialsPerSlot)throw std::runtime_error("native material budget");
             renderer_.SetNativeModelMaterials(uint32_t(slot)*SceneRenderer::kNativeMaterialsPerSlot,NativeMaterials(car.nativeMaterials));
             gt4TexelsUsed_=cursor;gt4Images_=std::move(imageCache);
@@ -3567,6 +3914,9 @@ private:
         auto emitShape = [&](size_t ci, const TrackChunk& chunk, const TrackShape& shape,bool extended=false) {
             std::vector<bool> physical(shape.polygons.size(),false);
             for(const auto& cell:chunk.surfaceGrid.cells)for(auto pi:cell)if(pi<physical.size())physical[pi]=true;
+            std::vector<CourseSurfaceMesh> surfaces(physical.size());
+            for (size_t pi = 0; pi < physical.size(); ++pi)
+                if (physical[pi]) surfaces[pi] = CoursePolygonMesh(chunk, shape.polygons[pi], true);
             for (size_t pi=0; pi<shape.polygons.size(); ++pi) {
                 if(extended && maskedPolygons[ci][pi])continue;
                 const TrackPolygon& p=shape.polygons[pi];
@@ -3582,7 +3932,7 @@ private:
                 for (size_t c = 0; c < (p.IsQuad() ? 4u : 3u); c++) ring.push_back(TrackVertexToWorld(chunk, shape.vertices[p.vertex[c]]));
                 // Saturated, pale or thin horizontal road faces are decals (start/finish line, kerb, painted strip)
                 // lying on the asphalt; give them their own tiny depth offset. The road itself is large and grey.
-                if (!extended && &shape==&chunk.road && ring.size() >= 3) {
+                if (&shape==&chunk.road && ring.size() >= 3) {
                     const int lo = std::min({int(p.color[0][0]), int(p.color[0][1]), int(p.color[0][2])});
                     const int hi = std::max({int(p.color[0][0]), int(p.color[0][1]), int(p.color[0][2])});
                     bool decal = hi - lo > 24 || lo > 0x80;
@@ -3602,8 +3952,13 @@ private:
                     if (decal) extra |= kCourseDecal;
                     extra |= kCourseSoft;
                 }
-                CourseSurfaceMesh mesh;
-                if(&shape==&chunk.road)mesh=CoursePolygonMesh(chunk,p,physical[pi]);
+                CourseSurfaceMesh temporary;
+                auto& mesh = physical[pi] ? surfaces[pi] : temporary;
+                if (&shape == &chunk.road) {
+                    if (!physical[pi]) mesh = CoursePolygonMesh(chunk, p, false);
+                    if (!physical[pi] && p.IsQuad() && uv && !semi && (p.renderOrder & 3) == 0 && (extra & kCourseDecal))
+                        FitRoadMarking(mesh, surfaces);
+                }
                 else{mesh.positions.assign(ring.begin(),ring.end());mesh.weights.resize(4);for(size_t k=0;k<4;++k)mesh.weights[k][k]=1;const auto order=CoursePolygonTriangles(p.IsQuad());mesh.indices.assign(order.begin(),order.end());}
                 for (size_t i : mesh.indices) {
                     SceneVertex o{};
@@ -3787,6 +4142,7 @@ private:
             }
         }
         std::printf("native scene: %zu coarse scenery polygons have detailed course replacements\n",replacedPolygons);
+        PrepareCourseStatics(track,vertices);
         originalCourseVertices_.clear();generatedCourseVertices_.clear();
         generatedWorldActive_=gt2::generated::ActiveMask();
         if(!generatedWorld_.Empty()) {
@@ -3798,6 +4154,61 @@ private:
         std::printf("native scene: course polygon check: %zu polygons, %zu whose triangles do not cover the polygon's area\n", checked, mismatched);
         std::printf("native scene: course, %zu chunk + %zu scenery-model vertices (%zu chunks, %zu models, %zu instances)\n", chunkVertices,
                     vertices.size() - chunkVertices, track.chunks.size(), track.sceneryModels.size(), track.sceneryInstances.size());
+    }
+
+    void PrepareCourseStatics(const Track& track,std::vector<SceneVertex>& vertices) {
+        courseViews_.clear();courseInstances_.clear();allCourseInstances_.clear();courseBatches_.clear();courseBatchVertices_=0;
+        for(size_t i=0;i<track.sceneryInstances.size();++i) {
+            const auto& instance=track.sceneryInstances[i];CourseInstance cached;
+            cached.radius=SceneryInstanceRadius(track,instance);
+            for(const auto& lod:track.sceneryLods.at(instance.lodList))
+                cached.matrices.push_back(SceneryInstanceMatrix(instance,track.sceneryModels.at(lod.model)));
+            courseInstances_.push_back(std::move(cached));allCourseInstances_.push_back(i);
+        }
+        std::map<BatchKey,size_t> frequencies;
+        auto collect=[&](const std::vector<uint16_t>& entries) {
+            Range previous{};
+            for(auto e:entries) {
+                const size_t index=e&0x3fff;
+                if(index>=chunkRanges_.size() || (e>>14)>2){previous={};continue;}
+                const auto& shape=chunkRanges_[index];
+                if(previous.count && shape.opaque.count)
+                    ++frequencies[{previous.first,previous.count,shape.opaque.first,shape.opaque.count}];
+                previous=shape.opaque;
+                for(const auto& semi:shape.semi)if(semi.count)previous={};
+            }
+        };
+        for(const auto& chunk:track.chunks) {
+            CourseView cached;cached.entries=chunk.renderList;cached.authoredMask=chunk.sceneryMask;
+            if(!cached.entries.empty()) {
+                cached.authoredMask=0;
+                for(auto e:cached.entries)if((e&0x3fff)<track.chunks.size())cached.authoredMask|=track.chunks[e&0x3fff].sceneryMask;
+            } else for(size_t i=0;i<track.chunks.size();++i)cached.entries.push_back(uint16_t(i));
+            cached.visible.assign(track.chunks.size(),false);uint32_t mask=0;
+            for(auto e:cached.entries)if((e&0x3fff)<track.chunks.size()) {
+                mask|=track.chunks[e&0x3fff].sceneryMask;
+                if((e>>14)<=2)cached.visible[e&0x3fff]=true;
+            }
+            for(size_t i=0;i<track.sceneryInstances.size();++i) {
+                const auto list=track.sceneryInstances[i].list;
+                if(list>=32 || (mask&(1u<<list)))cached.instances.push_back(i);
+            }
+            collect(cached.entries);courseViews_.push_back(std::move(cached));
+        }
+        std::vector<uint16_t> entire;for(size_t i=0;i<track.chunks.size();++i)entire.push_back(uint16_t(i));collect(entire);
+        std::vector<std::pair<BatchKey,size_t>> ranked(frequencies.begin(),frequencies.end());
+        std::stable_sort(ranked.begin(),ranked.end(),[](const auto& a,const auto& b){return a.second>b.second;});
+        // Bound duplicate vertices and keep batches small enough for useful frustum rejection.
+        constexpr size_t budget=65536,maxBatch=4096;
+        for(const auto& [key,frequency]:ranked) {
+            (void)frequency;const size_t count=size_t(key[1])+key[3];
+            if(count>maxBatch || courseBatchVertices_+count>budget || vertices.size()+count>kTrackVertexLimit)continue;
+            std::vector<SceneVertex> joined;joined.reserve(count);
+            joined.insert(joined.end(),vertices.begin()+key[0],vertices.begin()+key[0]+key[1]);
+            joined.insert(joined.end(),vertices.begin()+key[2],vertices.begin()+key[2]+key[3]);
+            courseBatches_.emplace(key,Range{uint32_t(vertices.size()),uint32_t(count)});
+            vertices.insert(vertices.end(),joined.begin(),joined.end());courseBatchVertices_+=count;
+        }
     }
 
     int NearestChunk(const std::array<float, 3>& eye) const {
@@ -3832,6 +4243,7 @@ private:
         bool separateWheels = false;
         std::array<std::array<uint32_t, 2>, 4> wheelRanges{};
         std::array<std::array<float, 3>, 4> wheelCentres{};
+        std::array<std::vector<std::array<float,3>>,4> tread;
         std::array<float,4> wheelBumpStop{1e9f,1e9f,1e9f,1e9f};
         float shadowHeight = 0;
         std::array<float,4> nativeModelRotation{0,0,0,1};
@@ -3973,7 +4385,10 @@ private:
                 o.pos[2] = v.z;
                 const size_t slot = p.IsQuad() ? kPacketSlot[i] : i;
                 for (int k = 0; k < 3; k++) o.color[k] = p.color[slot][size_t(k)] / 255.0f;
-                if (p.IsTextured()) SetTexture(o, p.tpage, p.clut, p.u[slot], p.v[slot]);
+                if (p.IsTextured()) {
+                    SetTexture(o, p.tpage, p.clut, p.u[slot], p.v[slot]);
+                    if (p.primCode & 1) o.flags |= kRawTexture;
+                }
                 if (p.IsSemiTransparent()) o.flags |= kSemiTransparent;
                 return o;
             };
@@ -4013,6 +4428,15 @@ private:
     std::array<bool, 2> smokeOpaque_{true, true};
     std::string trackName_;
     std::unique_ptr<Track> track_;
+    struct CourseView {std::vector<uint16_t> entries;std::vector<bool> visible;uint32_t authoredMask=0;std::vector<size_t> instances;};
+    struct CourseInstance {double radius=0;std::vector<std::array<float,16>> matrices;};
+    using BatchKey=std::array<uint32_t,4>;
+    std::vector<CourseView> courseViews_;
+    std::vector<CourseInstance> courseInstances_;
+    std::vector<size_t> allCourseInstances_;
+    std::map<BatchKey,Range> courseBatches_;
+    size_t courseBatchVertices_=0;
+    bool coursePreparation_=true,courseBatching_=true;
     std::vector<ShapeRanges> chunkRanges_, extendedChunkRanges_, modelRanges_;
     std::vector<std::vector<size_t>> wallConflicts_;
     struct PolygonReplacement { Range range; std::vector<uint16_t> chunks; Range clipped{}; };
@@ -4026,6 +4450,8 @@ private:
     };
     std::vector<InstanceReplacement> instanceReplacements_;
     TrackStats stats_;
+    std::vector<CourseMeshRange> importedCourseRanges_;
+    gt2::CourseVisibility importedCourseVisibility_;
     size_t courseVertexCount_=0,droppedCourseVertices_=0;
     std::vector<BackdropRange> backdropRanges_;
     std::array<float, 3> skyColor_{0.45f, 0.58f, 0.78f};

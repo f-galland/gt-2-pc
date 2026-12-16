@@ -63,6 +63,7 @@ texture_mapping=perspective
 scenery_detail=original
 draw_distance=all
 mirror_draw_distance=all
+static_course_cache=1
 adaptive=60
 rumble=100
 unlock_courses=0
@@ -87,7 +88,7 @@ vr_binding_7=7
 vr_hud_map=1
 vr_hud_lap=1
 vr_hud_records=1
-vr_hud_gauges=0
+vr_hud_gauges=1
 vr_hud_turbo=1
 vr_hud_tyres=1
 vr_hud_mirror=1
@@ -98,6 +99,8 @@ vr_hud_replay=1
 profiler=0
 vr_foveation=2
 vr_refresh=72
+vr_appsw_gt2=45
+vr_appsw_gt4=36
 unlock_sim_events=0
 )settings";
 void Command(android_app*, int32_t command) {
@@ -182,6 +185,9 @@ void android_main(android_app* app) {
                         }
                         auto args = gt2game::InstalledDiscArguments("gt2game", root, gt2::os::SavesDir(), mode);
                         args.push_back("--vr");
+                        if (gt2game::DescribeDiscSelection(mode).saveMode == "arcade" && std::filesystem::exists(root/"gt4-tracks/menu/catalog.json")) {
+                            args.push_back("--mods");args.push_back((root/"gt4-tracks").string());
+                        }
                         std::vector<char*> argv;
                         for (auto& arg : args) argv.push_back(arg.data());
                         const int code = gt2game::GameMain(int(argv.size()), argv.data());

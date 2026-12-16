@@ -11,6 +11,7 @@
 #include <vulkan/vulkan.h>
 
 #include "game_window.h"
+#include "platform/xr/vr_controls.h"
 #include "pc_overlay.h"
 
 #include <android/log.h>
@@ -184,7 +185,15 @@ public:
         value=driving_.Angle();return true;
     }
     void AppendDrivingVisuals(std::vector<gt2view::DrawItem>& items, const float* vehicleFrame) override {
-        if (stereoFrame_ && !vrMenuActive_ && drivingActive_) hands_->Append(items, tracking_, driving_, EffectiveDrivingSettings(OverlayDrivingSettings()), vehicleFrame ? vehicleFrame : drivingMatrix_);
+        if (!stereoFrame_ || vrMenuActive_ || !drivingActive_) return;
+        const auto settings=EffectiveDrivingSettings(OverlayDrivingSettings());
+        const auto first=items.size();
+        hands_->Append(items, tracking_, driving_, settings, vehicleFrame ? vehicleFrame : drivingMatrix_);
+        if(!vehicleFrame && renderer_->warpFrame.time && first<items.size()) {
+            // The interactive rim precedes the gloves. Its transform includes steering.
+            const bool rim=settings.mode==1 && !settings.authoredWheel;
+            renderer_->warpFrame.wheel=gt2view::warp::fromFloat(rim ? items[first].mvp : drivingMatrix_);
+        }
     }
     bool TakeTimingReset() override { const bool reset = timingReset_; timingReset_ = false; return reset; }
     void BeginRenderFrame() override;
@@ -200,9 +209,44 @@ public:
     std::vector<int> RefreshRates() const override {
         std::vector<int> rates;
         for (double rate : session_->Info().refreshRates) rates.push_back(int(rate + 0.5));
+        if (session_->WarpAvailable() && !warpBlocked_ && renderer_->UsesDynamicRendering()) {
+            for(int half:{36,45})
+                if(std::find(rates.begin(),rates.end(),2*half)!=rates.end()) rates.push_back(half);
+        }
         return rates;
     }
-    bool SetRefreshRate(int hz) override { return session_->SetRefreshRate(float(hz)); }
+    static int DisplayHz(int rate) { return (rate==36 || rate==45)?2*rate:rate; }
+    bool SetEyeScale(int percent) override {
+        if (!stereo_ || stereoFrame_ || percent < 50 || percent > 200) return false;
+        const auto& info = session_->Info();
+        const VkExtent2D old{session_->StereoWidth(), session_->StereoHeight()};
+        const VkExtent2D next{uint32_t(std::lround(info.viewWidth * percent / 100.0)),
+                              uint32_t(std::lround(info.viewHeight * percent / 100.0))};
+        if (old.width == next.width && old.height == next.height) return true;
+        const auto format = session_->StereoRenderFormat();
+        const auto resize = [&](VkExtent2D size) {
+            renderer_->CreateStereoTarget(size, format, VrOptionsInUse().multiview);
+            session_->CreateStereoSwapchains(size.width, size.height, true);
+        };
+        lastStereo_ = directFrame_ = false;
+        warpHistory_ = {};
+        renderer_->warpFrame = {};
+        try {
+            resize(next);
+            std::printf("xr: resized eyes to %ux%u\n", next.width, next.height);
+            return true;
+        } catch (const std::exception& error) {
+            std::printf("xr: restoring previous eye size after %s\n", error.what());
+            resize(old);
+            return false;
+        }
+    }
+    bool SetRefreshRate(int hz) override {
+        if (!session_->SetRefreshRate(float(DisplayHz(hz)))) return false;
+        warpHistory_={};
+        warpBlocked_=false;
+        return true;
+    }
     Clock::time_point DisplayTime() const override { return session_->LastDisplayTime(); }
     void SleepUntil(Clock::time_point t) override;
     bool VBlankTiming(Clock::time_point& vblank, Clock::duration& period) const override;
@@ -219,6 +263,30 @@ public:
         const VkImage target = std::getenv("GT2_XR_COPY_DEPTH") ? VK_NULL_HANDLE : session_->AcquireStereoRenderImage();
         renderer_->SetExternalStereoImage(target);
         directFrame_ = target != VK_NULL_HANDLE;
+        auto& frame=renderer_->warpFrame;
+        const bool request=directFrame_ && frame.time && sceneItems && shotPath.empty();
+        if (renderer_->EnableWarp(request)) {
+            gt2view::warp::Uniform data{};
+            gt2view::warp::PoseD delta{};
+            gt2view::warp::Target output{};
+            const bool continuous=gt2view::warp::prepare(frame,warpHistory_,data,delta);
+            if(!continuous) ++warpCuts_;
+            if(++warpSamples_==180) {
+                std::printf("AppSW history: %u/180 continuous, view=%d, player=%d, delta=%.3fm, dt=%.2fms\n",
+                    180-warpCuts_,frame.camera,data.player,gt2view::warp::translationMetres(delta),
+                    warpHistory_.time ? (frame.time-warpHistory_.time)*1e-6 : 0.);
+                warpCuts_=warpSamples_=0;
+            }
+            if(session_->AcquireWarp(output,delta,!continuous,rig_.nearZ/frame.scale)) {
+                renderer_->SetWarp(output,data);
+                if(!warpHistory_.time) std::printf("AppSW: %dx%d per eye at %d -> %d\n",int(output.extent.width),int(output.extent.height),
+                                                  OverlayRefreshRate(),DisplayHz(OverlayRefreshRate()));
+                warpHistory_=frame;
+            } else { warpHistory_={}; warpBlocked_=true; }
+        } else {
+            warpHistory_={};
+            if (request) warpBlocked_=true;
+        }
         renderer_->DrawStereo(items, shotPath, sceneItems);
     }
     void CancelStereoScene() override { stereoFrame_ = false; }
@@ -243,6 +311,7 @@ private:
     gt2::vr::DrivingController driving_;
     gt2::vr::TrackedControllers tracking_;
     std::unique_ptr<gt2view::VrDrivingVisuals> hands_;
+    gt2::vr::TouchMenuShoulder menuShoulder_;
     bool drivingActive_ = false, vrMenuActive_ = false;
     float steering_ = 0, drivingMatrix_[16]{};
 
@@ -259,6 +328,9 @@ private:
     bool stereo_ = false;
     bool stereoFrame_ = false;
     bool lastStereo_ = false;
+    gt2view::warp::Frame warpHistory_{};
+    bool warpBlocked_=false;
+    unsigned warpSamples_=0,warpCuts_=0;
     gt2::vr::Recenter recenter_;
     gt2::vr::Settings rig_;
     gt2::vr::EyeView eyes_[2];
@@ -268,7 +340,7 @@ AndroidWindow::AndroidWindow(const std::string& title, bool deterministic) : det
     gt2::xr::SessionOptions options;
     options.appName = "gt2game";
     options.alternateMenuChord = true;
-    options.refreshHz = float(OverlayRefreshRate());
+    options.refreshHz = float(DisplayHz(OverlayRefreshRate()));
     options.quadWidth = uint32_t(kCinemaWidth);
     options.quadHeight = uint32_t(kCinemaHeight);
     options.androidVm = android::JavaVm();
@@ -299,7 +371,7 @@ AndroidWindow::AndroidWindow(const std::string& title, bool deterministic) : det
 void AndroidWindow::ConfigureVr() {
     renderer_->WaitFrame(); // Finish pending direct rendering before swapchain replacement.
     const auto& info = session_->Info();
-    session_->SetRefreshRate(float(OverlayRefreshRate()));
+    session_->SetRefreshRate(float(DisplayHz(OverlayRefreshRate())));
     const VrOptions& vr = VrOptionsInUse();
     renderer_->SetFoveation(OverlayFoveation());
     rig_.horizonLock = vr.horizonLock;
@@ -367,6 +439,7 @@ void AndroidWindow::Pump() {
     gt2::input::Ps1PadFrame pad;
     session_->ReadController(pad, gt2::input::android::XrVibration());
     UpdateDriving();
+    menuShoulder_.Apply(pad, tracking_.grip[0], !drivingActive_ && !vrMenuActive_);
     if (!vrMenuActive_ && drivingActive_ && OverlayControlBindings().steeringStick == 1) {
         std::swap(pad.analog[0],pad.analog[2]); std::swap(pad.analog[1],pad.analog[3]);
         pad.buttons &= ~(gt2::input::ps1::kLeft|gt2::input::ps1::kRight|gt2::input::ps1::kUp|gt2::input::ps1::kDown);
@@ -427,6 +500,7 @@ bool AndroidWindow::BeginStereoScene(const gt2::vr::Camera& camera, gt2::vr::Vie
     gt2::vr::EyeView eyes[2];
     if (!session_->LocateViews(head, eyes)) return false;
     if (session_->TakeRecenter() || recenter_.Pending()) {
+        warpHistory_={};
         recenter_.Latch(head);
         driving_.Reset();
         std::printf("xr: seated recenter (reference-space height %.3f m removed, yaw %.1f deg)\n", double(head.position[1]), double(recenter_.Yaw()) * 180.0 / 3.14159265358979323846);
@@ -447,6 +521,21 @@ bool AndroidWindow::BeginStereoScene(const gt2::vr::Camera& camera, gt2::vr::Vie
     gt2::vr::HudProjection(head, eyes, matrices.hudVP);
     std::memcpy(matrices.worldVP, view.worldVP, sizeof(matrices.worldVP));
     std::memcpy(matrices.skyVP, view.skyVP, sizeof(matrices.skyVP));
+    auto& f=renderer_->warpFrame;
+    f={};
+    const int rate=OverlayRefreshRate();
+    if((rate==36 || rate==45) && !warpBlocked_ && session_->Info().warpSize.width &&
+       std::abs(session_->Info().refreshHz-DisplayHz(rate))<.5) {
+        f.time=std::chrono::duration_cast<std::chrono::nanoseconds>(session_->LastDisplayTime().time_since_epoch()).count();
+        f.scale=rig_.worldScale;
+        std::copy_n(view.refEye,3,f.origin);
+        std::memcpy(f.vp,view.worldVP,sizeof(f.vp));
+        double q[4];std::copy_n(view.eyeQuat[0],4,q);
+        auto transform=gt2view::warp::rotation(q);
+        for(int k=0;k<3;++k) transform[12+k]=view.eyeWorld[0][k];
+        const auto world=gt2view::warp::narrow(transform);
+        f.rig=gt2view::warp::worldFromLocal(world.data(),eyes[0].pose.orientation,eyes[0].pose.position,f.scale);
+    }
     renderer_->SetStereoViews(matrices);
     renderer_->BeginFrameUploads();
     for (int v = 0; v < 2; v++) {
@@ -478,6 +567,7 @@ void AndroidWindow::EndRenderFrame() {
         std::printf("xr: slow mono completion, render wait %.1f ms, GPU %.1f ms, compositor %.1f ms\n",
             std::chrono::duration<double,std::milli>(renderDone-waitStarted).count(),renderer_->GpuMilliseconds(),
             std::chrono::duration<double,std::milli>(xrDone-renderDone).count());
+    if(!stereoFrame_) warpHistory_={};
     lastStereo_ = stereoFrame_;
     stereoFrame_ = false;
     frameOpen_ = false;
@@ -485,6 +575,7 @@ void AndroidWindow::EndRenderFrame() {
 
 void AndroidWindow::IdleFrame() {
     if (!session_->Running() || !session_->BeginFrame()) return;
+    warpHistory_={};
     if (lastStereo_ && renderer_->StereoReady()) {
         const VkImage depth = !directFrame_ && renderer_->EffectiveMsaa() == 1 ? renderer_->StereoDepthImage() : VK_NULL_HANDLE;
         session_->SubmitStereoFrame(renderer_->StereoImage(), depth, eyes_, rig_.nearZ);

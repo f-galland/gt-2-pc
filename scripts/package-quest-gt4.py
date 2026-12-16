@@ -1,7 +1,7 @@
-"""Package a complete 0.9.0 GT4 model set for desktop or Quest installation.
+"""Package GT4 data for desktop or Quest installation.
 
-The bundle contains only model assets and optional catalogue expansions. Saves,
-settings, original disc files and HD menus are never included or replaced.
+The local bundle includes models, catalogue expansions, audio and optional driving data.
+Keep it private. Saves, settings and HD menus are never included or replaced.
 Diagnostic subsets are intentionally rejected, including model-only bundles.
 """
 import argparse
@@ -37,7 +37,82 @@ def allowed(name):
     return bool(re.fullmatch(r'(modelsets/gt4|arcade/expansions/gt4|simulation/expansions/gt4)(/[A-Za-z0-9_.-]+)+', name)) and '..' not in PurePosixPath(name).parts and PurePosixPath(name).as_posix() == name
 
 
+PHYSICS = 'modelsets/gt4/physics/'
+
+
+def validate_physics(names, read_bytes, source):
+    files = {name for name in names if name.startswith(PHYSICS)}
+    if not files:
+        if source.get('physics') or any(name.startswith('modelsets/gt4/gt4-tracks/') for name in names):
+            raise ValueError('Missing GT4 physics files')
+        print('Car-only bundle. Re-import GT4 US v1.01 from ISO for experimental physics.')
+        return
+    if not source.get('core', True) or source.get('catalogueCars', 722) != 722:
+        raise ValueError('Incompatible GT4 physics source')
+    marker, core = PHYSICS+'COMPONENTS.json', PHYSICS+'CORE.GT4'
+    if not {marker, core} <= files:
+        raise ValueError('Incomplete GT4 physics data')
+    info = json.loads(read_bytes(marker))
+    base = dict(format='gt4-native-source-data', version=3, components=['physics'])
+    tracks = 'modelsets/gt4/gt4-tracks/'
+    if info == dict(base, components=['physics','ai']):
+        courses = json.loads(Path(__file__).with_name('gt4_course_catalog.json').read_text())['courses']
+        required = {tracks+'menu/catalog.json',tracks+'empty.trp'}
+        native = set()
+        for course in courses:
+            required.add(tracks+'tracks/gt4_'+course+'.json')
+            for ext in ('.gltf','.bin'):
+                required.add(tracks+'geometry/'+course+'/'+course+ext)
+            for mode in ('race','race8','race12','race16','time'):
+                required.add(tracks+'menu/'+course+'-'+mode+'.png')
+            for folder,ext in [('surfaces','.rnw4'),('environments','.env0'),('vol/crs','.ad')]:
+                native.add(PHYSICS+folder+'/'+course+ext)
+        if missing := (required | native) - names:
+            raise ValueError('Missing GT4 circuit file: '+min(missing))
+        digest = hashlib.sha256()
+        for path in sorted(native):
+            digest.update(path.removeprefix(PHYSICS).encode('ascii') + hashlib.sha256(read_bytes(path)).digest())
+        if digest.hexdigest() != '00d3489a0942dee5274abfb4fc5f440d1180d3e7fb1e6b794897bc5be60f85e9':
+            raise ValueError('Unsupported GT4 course or AI data')
+        files -= native
+    elif info != base or any(name.startswith(tracks) for name in names):
+        raise ValueError('Incomplete GT4 physics or AI data')
+    if hashlib.sha1(read_bytes(core)).hexdigest() != '30031137ce494323816bb707b90d3ec0d07937d2':
+        raise ValueError('Unsupported GT4 physics image')
+    digest = hashlib.sha256()
+    for name in sorted(files - {marker, core}):
+        table = name.removeprefix(PHYSICS+'vol/specdb/GT4_US2560/')
+        if not re.fullmatch(r'\w+\.(dbt|idi)', table):
+            raise ValueError('Unexpected GT4 physics file: '+name)
+        digest.update(table.encode('ascii') + hashlib.sha256(read_bytes(name)).digest())
+    if digest.hexdigest() != 'aa4191dfe74aac73da257493f56261430ea18829d6a254dee848c6ada1e1cece':
+        raise ValueError('Incomplete or modified GT4 US v1.01 physics tables')
+
+
+def validate_audio(names, read_bytes):
+    root = 'modelsets/gt4/audio/'
+    if not any(name.startswith(root) for name in names):
+        return
+    index = root+'index.json'
+    if index not in names:
+        raise ValueError('Missing GT4 engine sound index')
+    expected = {index}
+    for row in json.loads(read_bytes(index)).values():
+        number, variant = row['number'], row['variant']
+        if not (0 <= number <= 65535 and 0 <= variant <= 7):
+            raise ValueError('Invalid GT4 engine sound mapping')
+        exhaust = ('turbo' if variant >= 4 else 'normal') + str(variant % 4)
+        for folder in ('engine', exhaust):
+            expected.add(f'{root}{folder}/{number:05}')
+    if expected != {name for name in names if name.startswith(root)}:
+        raise ValueError('GT4 engine banks differ from the sound index')
+
+
 def validate_catalogue(names, read_bytes):
+    validate_audio(names, read_bytes)
+    music = {name for name in names if name.startswith('modelsets/gt4/music/')}
+    if music and music != {f'modelsets/gt4/music/{i}.ads' for i in range(65)}:
+        raise ValueError('Incomplete GT4 racing playlist')
     """Validate active catalogue references as well as the checksum inventory."""
     def data(name):
         if name not in names:
@@ -68,6 +143,7 @@ def validate_catalogue(names, read_bytes):
     source = manifest.get('source') or {}
     if not isinstance(source, dict):
         raise ValueError('Invalid GT4 source metadata')
+    validate_physics(names, read_bytes, source)
     replacements = source.get('replacementCars', 388)
     catalogue = source.get('catalogueCars', 722)
     if not isinstance(replacements, int) or not isinstance(catalogue, int) or replacements < 1 or catalogue < 1:
@@ -186,6 +262,25 @@ def build(args):
         if name in files and files[name] != path:
             raise ValueError('Conflicting model asset: ' + name)
         files[name] = path
+    for path in (pack/'gt4-tracks').rglob('*'):
+        if path.is_file():
+            if not path.resolve().is_relative_to(pack.resolve()):
+                raise ValueError('Course asset outside pack')
+            add(path, 'modelsets/gt4/'+path.relative_to(pack).as_posix())
+    for path in (pack/'music').rglob('*'):
+        if path.is_file():
+            if not path.resolve().is_relative_to(pack.resolve()):
+                raise ValueError('Music asset outside pack')
+            add(path, 'modelsets/gt4/'+path.relative_to(pack).as_posix())
+    for path in (pack/'audio').rglob('*'):
+        if path.is_file():
+            if not path.resolve().is_relative_to(pack.resolve()):
+                raise ValueError('Audio asset outside pack')
+            add(path, 'modelsets/gt4/'+path.relative_to(pack).as_posix())
+    for path in (pack/'physics').rglob('*'):
+        if path.is_file():
+            add(path, PHYSICS+path.relative_to(pack/'physics').as_posix())
+
     def native_asset(path):
         # Follow explicit glTF/palette references, never recursively traverse
         # source junctions. Some textures are beside the native overlay.

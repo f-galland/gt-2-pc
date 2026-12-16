@@ -12,6 +12,7 @@
 #include "cockpit_camera.h"
 namespace gt2::career { struct CareerSave; struct CareerData; struct NewGameDefaults; }
 namespace gt2game {
+inline int engineAudioMode = 0;
 class GameWindow;
 class FrameProfiler;
 bool FrameProfilerEnabled();
@@ -20,6 +21,9 @@ void LoadOverlaySettings(const std::string& baseSettingsPath);
 bool OverlayRightStickPedals();
 int AdaptivePedalStrength();
 int OverlayRefreshRate();
+#ifdef __ANDROID__
+void SelectRaceRefresh(GameWindow& window, bool imported);
+#endif
 int OverlayFoveation();
 const gt2::vr::DrivingSettings& OverlayDrivingSettings();
 const gt2::vr::ControlBindings& OverlayControlBindings();
@@ -43,6 +47,7 @@ bool OverlayMetricUnits(bool fallback);
 int OverlayVrScale(); // -1 unless the player saved an eye scale
 int OverlayRumbleStrength(); // 0..100 percent
 void ShowPcOverlay(GameWindow& window, const std::vector<gt2view::DrawItem>& background, size_t sceneCount);
+void SetRacePhysicsContext(std::function<std::string()> label, std::function<std::string(int)> toggle);
 void SetArcadeGarageCheatContext(std::function<std::string()> action);
 void SetSimulationCheatContext(gt2::career::CareerSave* save, const gt2::career::CareerData* data, const std::string& path = {}, const gt2::career::NewGameDefaults* defaults = nullptr);
 bool TakeCampaignChangeRequest();

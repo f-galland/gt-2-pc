@@ -3,6 +3,7 @@
 // race (moved out of main.cpp): the disc-derived race data, the race options, the shell's console log, the headless
 // drivers and the self-test. See main.cpp for the command line.
 #include <array>
+#include <functional>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -93,13 +94,10 @@ struct RaceData {
     std::vector<std::shared_ptr<const gt2::ResolvedCar>> opponentMods;
 };
 
-// A dirt event's ghost recording: GT2.VOL dirt/<region><letter>_<course> (region 'a' on the builds whose recordings the
-// 30 Hz simulation plays; the letter from the event code's last digit, DO30003 -> 'c'). Null when the disc has no such
-// file; throws when the file is not a readable dirt ghost file.
-std::optional<gt2::ReplayFile> ReadDirtGhostFile(const gt2::GtfsVolume& vol, char region, char letter, const std::string& course);
-// The region of the ghost recordings this build can play ('a'), or 0: a European disc's dirt recordings are 25 fps (PAL)
-// and every build of the port steps at 30 Hz, so they are not played.
-char DirtGhostRegion(const gt2::DiscImage& disc);
+// The 30 Hz simulation uses dirt/a recordings on both US and European discs.
+// The event suffix selects the letter (DO30003 -> c).
+std::optional<gt2::ReplayFile> ReadDirtGhostFile(const gt2::GtfsVolume& vol, char letter, const std::string& course,
+                                                 const std::string& event, std::optional<gt2::sim::CarParams>& params);
 
 // The course-side inputs of the disc-derived race data: the course's .crsinfo entry (index; flags: dirt, point to point)
 // and its race data (start lines, race lists). A disc course: from .crsinfo and the .tro; a mod course: from its file.
@@ -192,7 +190,8 @@ gt2::sim::PadRecord ScriptedPad(int step);
 gt2::sim::PadRecord LicenseDriverPad(const gt2::sim::RaceSim& race, const gt2::LicenseTest& test, double decel);
 
 // --headless <seconds>: the race without a window.
-int Headless(const RaceData& data, size_t carCount, const RaceOptions& options, double seconds);
+int Headless(const RaceData& data, size_t carCount, const RaceOptions& options, double seconds,
+             const std::function<void(gt2::sim::RaceSim&)>& attach = {});
 // --selftest.
 int SelfTest(const RaceData& data, size_t carCount);
 
